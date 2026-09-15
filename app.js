@@ -45,6 +45,14 @@
   const explainModalClose      = document.getElementById('explainModalClose');
   const explainModalBody        = document.getElementById('explainModalBody');
 
+  const annotateModal        = document.getElementById('annotateModal');
+  const annotateModalTitle     = document.getElementById('annotateModalTitle');
+  const annotateModalClose      = document.getElementById('annotateModalClose');
+  const annotateCanvasWrap       = document.getElementById('annotateCanvasWrap');
+  const annotateImage             = document.getElementById('annotateImage');
+  const annotateClearBtn           = document.getElementById('annotateClearBtn');
+  const annotateSaveBtn             = document.getElementById('annotateSaveBtn');
+
   const DEFAULT_K = 5;
 
   let selectFramesMode = false;
@@ -60,13 +68,16 @@
   let currentVideoName = null; // database/<currentVideoName>/ for the loaded video
   let lastSearchQuery = null;  // last non-empty query actually sent to the backend
   let lastSearchK = null;      // k used for that last search
-  let lastFeedback = null;     // { positiveLabels, negativeLabels } from the last applied
-                                // feedback round, or null if none is active for this query
-  let explainCache = null;     // { negative } captioned once per feedback round by
+  let lastFeedback = null;     // { positiveLabels, negativeLabels, queryVector, boxesByLabel }
+                                // from the last applied feedback round, or null if none is
+                                // active for this query
+  let explainCache = null;     // { positive, negative } captioned once per feedback round by
                                 // /api/explain — reused on repeat Explain clicks so LLaVA
                                 // doesn't re-run until the next Feedback round
   let searchLocked = false;    // true once a search has been submitted — the search box then
                                 // shows that query read-only until "New search" resets it
+  let annotateState = null;    // { card, label, url, boxes, nextId } for the frame currently open
+                                // in the annotate modal, or null while it's closed
 
   const clamp = (v, min, max) => Math.min(max, Math.max(min, v));
 
@@ -538,9 +549,13 @@
   // k (number of results to retrieve) — update the live label while
   // dragging, but only rerun the last search once the user lets go
   // ('change', not 'input') and only if k actually moved since that search.
-  // If a feedback round is active for the current query, re-run *that*
-  // (same positive/negative labels, new k) instead of the plain text
-  // search, so resizing the result set doesn't throw away the feedback.
+  // If a feedback round is active for the current query, resize *that*
+  // (same updated query vector, new k) instead of the plain text search, so
+  // resizing the result set doesn't throw away the feedback. This resends
+  // lastFeedback.queryVector rather than the original positive/negative
+  // labels — the boxes (if any) behind that round are cleared server-side
+  // right after the round runs (see server.py's handle_feedback), so
+  // re-deriving the vector from labels here would fail once they're gone.
   kSlider.addEventListener('input', () => {
     kValueEl.textContent = kSlider.value;
   });
@@ -549,7 +564,7 @@
     if (!lastSearchQuery || Number(kSlider.value) === lastSearchK) return;
 
     if (lastFeedback) {
-      performFeedbackSearch(lastFeedback.positiveLabels, lastFeedback.negativeLabels, Number(kSlider.value));
+      resizeFeedbackSearch(lastFeedback.queryVector, Number(kSlider.value));
     } else {
       performSearch(lastSearchQuery);
     }
@@ -638,15 +653,62 @@
     }
 
     setResultActionsVisible(true);
+    markAnnotatedCards();
+  }
+
+  // Marks every current result card that already has saved bounding boxes
+  // (from a prior annotate round, possibly a past session) with
+  // 'has-boxes', so Feedback can enable itself purely off that -- without
+  // this, a video re-opened after boxes were saved earlier would show
+  // Feedback disabled until the user reselected frames.
+  async function markAnnotatedCards() {
+    if (!currentVideoName) return;
+
+    let data;
+    try {
+      const res = await fetch(`/api/annotations?video_name=${encodeURIComponent(currentVideoName)}`);
+      data = await res.json();
+    } catch (err) {
+      return; // server.py isn't running / not reachable -- leave it selection-gated only
+    }
+
+    const annotations = data.annotations || {};
+    for (const card of searchResults.querySelectorAll('.result-card')) {
+      const boxes = annotations[card.dataset.frameLabel] || [];
+      card.classList.toggle('has-boxes', boxes.length > 0);
+      if (boxes.length > 0) {
+        const img = card.querySelector('img');
+        if (img) await updateCardThumbnail(card, img.dataset.originalSrc || img.src, boxes);
+      }
+    }
+    updateFeedbackAvailability();
   }
 
   function buildResultCard({ thumb, label, caption }) {
     const card = document.createElement('div');
     card.className = 'result-card';
 
+    const thumbWrap = document.createElement('div');
+    thumbWrap.className = 'result-thumb';
+
     const img = document.createElement('img');
     img.src = thumb;
     img.alt = label;
+    img.dataset.originalSrc = thumb; // the clean frame — annotate() draws on top of this, never a
+                                      // previously-annotated thumbnail
+
+    const annotateBtn = document.createElement('button');
+    annotateBtn.type = 'button';
+    annotateBtn.className = 'annotate-btn';
+    annotateBtn.textContent = '🖍️';
+    annotateBtn.title = 'Annotate frame (bounding box feedback)';
+    annotateBtn.addEventListener('click', (e) => {
+      e.stopPropagation();
+      openAnnotateTool(card);
+    });
+
+    thumbWrap.appendChild(img);
+    thumbWrap.appendChild(annotateBtn);
 
     const meta = document.createElement('div');
     meta.className = 'result-meta';
@@ -661,10 +723,256 @@
 
     meta.appendChild(labelEl);
     meta.appendChild(captionEl);
-    card.appendChild(img);
+    card.appendChild(thumbWrap);
     card.appendChild(meta);
 
     return card;
+  }
+
+  // ---------------------------------------------------------------------
+  // Annotate modal — draws bounding boxes on one retrieved frame, shown at
+  // a larger scale. Boxes are stored as fractions of the frame's own
+  // width/height (0-1) so they stay valid regardless of display size.
+  // GET/POST /api/annotations (server.py -> models/annotation.py) persist
+  // them to database/<video name>/<video name>_annotations.json, keyed by
+  // frame label.
+  // ---------------------------------------------------------------------
+
+  function openAnnotateTool(card) {
+    if (!currentVideoName) return;
+    const label = card.dataset.frameLabel;
+    const img = card.querySelector('img');
+    if (!label || !img) return;
+
+    // Always annotate on top of the clean frame — if a previous round of
+    // boxes is already baked into the thumbnail, img.src would be that
+    // rendered version, not the original.
+    const cleanUrl = img.dataset.originalSrc || img.src;
+
+    annotateState = { card, label, url: cleanUrl, boxes: [], nextId: 1 };
+    annotateModalTitle.textContent = card.querySelector('.result-label')?.textContent || 'Annotate frame';
+    annotateImage.src = cleanUrl;
+    renderAnnotateBoxes();
+    annotateModal.hidden = false;
+
+    loadAnnotations(label);
+  }
+
+  async function loadAnnotations(label) {
+    try {
+      const res = await fetch(
+        `/api/annotations?video_name=${encodeURIComponent(currentVideoName)}&label=${encodeURIComponent(label)}`
+      );
+      const data = await res.json();
+      // The modal may have been closed / reopened on a different frame
+      // before this resolved — don't clobber whatever is showing now.
+      if (!annotateState || annotateState.label !== label) return;
+
+      const boxes = data.boxes || [];
+      annotateState.boxes = boxes;
+      annotateState.nextId = boxes.reduce((max, b) => Math.max(max, b.id), 0) + 1;
+      renderAnnotateBoxes();
+    } catch (err) {
+      // server.py isn't running / not reachable — start with no boxes restored
+    }
+  }
+
+  function renderAnnotateBoxes() {
+    annotateCanvasWrap.querySelectorAll('.annotate-box').forEach((el) => el.remove());
+    if (!annotateState) return;
+
+    for (const box of annotateState.boxes) {
+      annotateCanvasWrap.appendChild(buildAnnotateBoxEl(box));
+    }
+  }
+
+  function buildAnnotateBoxEl(box) {
+    const el = document.createElement('div');
+    el.className = 'annotate-box';
+    positionAnnotateBoxEl(el, box);
+
+    const del = document.createElement('button');
+    del.type = 'button';
+    del.className = 'box-delete';
+    del.textContent = '✕';
+    del.title = 'Remove this box';
+    del.addEventListener('click', (e) => {
+      e.stopPropagation();
+      annotateState.boxes = annotateState.boxes.filter((b) => b.id !== box.id);
+      el.remove();
+    });
+
+    el.appendChild(del);
+    return el;
+  }
+
+  function positionAnnotateBoxEl(el, box) {
+    el.style.left = `${box.x * 100}%`;
+    el.style.top = `${box.y * 100}%`;
+    el.style.width = `${box.width * 100}%`;
+    el.style.height = `${box.height * 100}%`;
+  }
+
+  // Drag-to-draw: mousedown starts a box at the pointer, mousemove resizes
+  // it, mouseup commits it (dropped if it never grew past a tiny threshold,
+  // so a stray click doesn't leave a zero-size box behind).
+  let drawing = null; // { startX, startY, el }
+
+  annotateCanvasWrap.addEventListener('mousedown', (e) => {
+    if (!annotateState || (e.target !== annotateCanvasWrap && e.target !== annotateImage)) return;
+    e.preventDefault();
+
+    const rect = annotateCanvasWrap.getBoundingClientRect();
+    const startX = clamp((e.clientX - rect.left) / rect.width, 0, 1);
+    const startY = clamp((e.clientY - rect.top) / rect.height, 0, 1);
+
+    const el = document.createElement('div');
+    el.className = 'annotate-box drawing';
+    el.style.left = `${startX * 100}%`;
+    el.style.top = `${startY * 100}%`;
+    el.style.width = '0%';
+    el.style.height = '0%';
+    annotateCanvasWrap.appendChild(el);
+
+    drawing = { startX, startY, el };
+  });
+
+  document.addEventListener('mousemove', (e) => {
+    if (!drawing) return;
+    const rect = annotateCanvasWrap.getBoundingClientRect();
+    const x = clamp((e.clientX - rect.left) / rect.width, 0, 1);
+    const y = clamp((e.clientY - rect.top) / rect.height, 0, 1);
+
+    const left = Math.min(x, drawing.startX);
+    const top = Math.min(y, drawing.startY);
+    const width = Math.abs(x - drawing.startX);
+    const height = Math.abs(y - drawing.startY);
+
+    drawing.el.style.left = `${left * 100}%`;
+    drawing.el.style.top = `${top * 100}%`;
+    drawing.el.style.width = `${width * 100}%`;
+    drawing.el.style.height = `${height * 100}%`;
+    drawing.rect = { left, top, width, height };
+  });
+
+  document.addEventListener('mouseup', () => {
+    if (!drawing) return;
+    const rect = drawing.rect;
+
+    // Too small to be an intentional box (e.g. a plain click) -> discard.
+    if (!rect || rect.width < 0.02 || rect.height < 0.02) {
+      drawing.el.remove();
+      drawing = null;
+      return;
+    }
+
+    const box = { id: annotateState.nextId++, x: rect.left, y: rect.top, width: rect.width, height: rect.height };
+    annotateState.boxes.push(box);
+    drawing.el.remove();
+    annotateCanvasWrap.appendChild(buildAnnotateBoxEl(box));
+    drawing = null;
+  });
+
+  annotateClearBtn.addEventListener('click', () => {
+    if (!annotateState) return;
+    annotateState.boxes = [];
+    renderAnnotateBoxes();
+  });
+
+  annotateSaveBtn.addEventListener('click', () => {
+    saveAnnotations();
+  });
+
+  async function saveAnnotations() {
+    if (!annotateState || !currentVideoName) return;
+    const { card, label, url, boxes } = annotateState;
+
+    annotateSaveBtn.disabled = true;
+    try {
+      const res = await fetch('/api/annotations', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ video_name: currentVideoName, label, boxes }),
+      });
+      if (!res.ok) throw new Error(`Save failed: ${res.status}`);
+
+      showToast('Bounding boxes saved.');
+      await updateCardThumbnail(card, url, boxes);
+      card.classList.toggle('has-boxes', boxes.length > 0);
+      updateFeedbackAvailability();
+      closeAnnotateModal();
+    } catch (err) {
+      showToast('Could not reach the Python backend.');
+    } finally {
+      annotateSaveBtn.disabled = false;
+    }
+  }
+
+  // Replaces a result card's thumbnail with the frame re-rendered with its
+  // boxes burned into the pixels (so object-fit: cover crops box and frame
+  // together, consistently), or restores the clean frame if boxes is empty.
+  // img.dataset.originalSrc keeps pointing at the clean frame either way,
+  // so re-opening the annotate tool always starts from unmarked pixels.
+  async function updateCardThumbnail(card, cleanUrl, boxes) {
+    const img = card.querySelector('img');
+    if (!img) return;
+
+    if (!boxes.length) {
+      img.src = cleanUrl;
+      return;
+    }
+
+    try {
+      img.src = await renderBoxesOntoImage(cleanUrl, boxes);
+    } catch (err) {
+      // Rendering failed (e.g. image failed to (re)load) — leave the
+      // thumbnail as it was rather than break the card.
+    }
+  }
+
+  function renderBoxesOntoImage(url, boxes) {
+    return new Promise((resolve, reject) => {
+      const image = new Image();
+      image.onload = () => {
+        const canvas = document.createElement('canvas');
+        canvas.width = image.naturalWidth;
+        canvas.height = image.naturalHeight;
+        const ctx = canvas.getContext('2d');
+        ctx.drawImage(image, 0, 0);
+
+        ctx.strokeStyle = '#3ecf5e';
+        ctx.fillStyle = 'rgba(62, 207, 94, 0.15)';
+        ctx.lineWidth = Math.max(2, Math.round(canvas.width * 0.006));
+        for (const box of boxes) {
+          const x = box.x * canvas.width;
+          const y = box.y * canvas.height;
+          const w = box.width * canvas.width;
+          const h = box.height * canvas.height;
+          ctx.fillRect(x, y, w, h);
+          ctx.strokeRect(x, y, w, h);
+        }
+
+        resolve(canvas.toDataURL('image/jpeg', 0.85));
+      };
+      image.onerror = reject;
+      image.src = url;
+    });
+  }
+
+  annotateModalClose.addEventListener('click', closeAnnotateModal);
+
+  annotateModal.addEventListener('click', (e) => {
+    if (e.target === annotateModal) closeAnnotateModal(); // click on the overlay, not the panel
+  });
+
+  document.addEventListener('keydown', (e) => {
+    if (e.key === 'Escape' && !annotateModal.hidden) closeAnnotateModal();
+  });
+
+  function closeAnnotateModal() {
+    annotateModal.hidden = true;
+    annotateState = null;
+    annotateCanvasWrap.querySelectorAll('.annotate-box').forEach((el) => el.remove());
   }
 
   function resetSearchResults() {
@@ -689,13 +997,16 @@
 
   // ---------------------------------------------------------------------
   // Select frames + Feedback buttons — both shown only while there are
-  // retrieved search results. Feedback stays disabled until at least one
-  // frame is selected. Selected frames are the ones the user is ruling
-  // out (negative signal); the rest of that same result set — left
-  // unselected — stands in as the positive signal. POST /api/feedback
-  // (server.py -> models/search.py's feedback_search_frames) folds their
-  // average image embeddings into the query via Rocchio's algorithm and
-  // re-searches the FAISS index with the updated query.
+  // retrieved search results. Feedback stays disabled until there's at
+  // least one negative selection or one saved bounding box (see
+  // updateFeedbackAvailability). Selected frames are the ones the user is
+  // ruling out (negative signal); the rest of that same result set — left
+  // unselected — stands in as the positive signal, and any bounding boxes
+  // saved on frames in either group add their own, more specific positive
+  // signal on top. POST /api/feedback (server.py -> models/search.py's
+  // feedback_search_frames) folds their average image embeddings into the
+  // query via Rocchio's algorithm and re-searches the FAISS index with the
+  // updated query.
   // ---------------------------------------------------------------------
 
   function setResultActionsVisible(visible) {
@@ -708,6 +1019,7 @@
     selectFramesMode = false;
     selectFramesBtn.classList.remove('active');
     selectFramesBtn.textContent = 'Select frames';
+    searchResults.classList.remove('selecting-frames');
     updateFeedbackAvailability();
   }
 
@@ -722,8 +1034,13 @@
     updateFeedbackAvailability();
   }
 
+  // Feedback needs at least one negative selection ("Select frames") or at
+  // least one bounding box saved on some frame in the current result set
+  // (its own, more specific positive signal) -- either is enough on its own.
   function updateFeedbackAvailability() {
-    feedbackBtn.disabled = selectedFrames.size === 0;
+    const hasNegativeSelection = selectedFrames.size > 0;
+    const hasBoundingBoxes = !!searchResults.querySelector('.result-card.has-boxes');
+    feedbackBtn.disabled = !hasNegativeSelection && !hasBoundingBoxes;
   }
 
   // Explain only makes sense once feedback has actually reshaped the current
@@ -738,6 +1055,7 @@
     selectFramesMode = !selectFramesMode;
     selectFramesBtn.classList.toggle('active', selectFramesMode);
     selectFramesBtn.textContent = selectFramesMode ? 'Selecting…' : 'Select frames';
+    searchResults.classList.toggle('selecting-frames', selectFramesMode);
   });
 
   feedbackBtn.addEventListener('click', () => {
@@ -745,7 +1063,7 @@
   });
 
   async function runFeedback() {
-    if (!currentVideoName || !lastSearchQuery || selectedFrames.size === 0) return;
+    if (!currentVideoName || !lastSearchQuery || feedbackBtn.disabled) return;
 
     const allCards = Array.from(searchResults.querySelectorAll('.result-card'));
     const negativeLabels = []; // selected -> ruled out
@@ -794,7 +1112,12 @@
       }
 
       lastSearchK = k;
-      lastFeedback = { positiveLabels, negativeLabels };
+      lastFeedback = {
+        positiveLabels,
+        negativeLabels,
+        queryVector: data.query_vector || null,
+        boxesByLabel: data.boxes || {}, // needed by Explain -- the memory file itself gets cleared
+      };
       explainCache = null; // this feedback round is new -- any cached captions are stale
       updateExplainAvailability();
       processing.finish('Search updated.');
@@ -804,12 +1127,63 @@
     }
   }
 
+  // Resizes an already-computed feedback round's result set to a new k by
+  // resending the query vector that round's /api/feedback call returned,
+  // instead of the original positive/negative labels — server.py just
+  // re-searches with it (models/search.py's search_with_vector), so this
+  // still works even after the boxes (if any) behind that round have been
+  // cleared server-side. Keeps lastFeedback.positiveLabels/negativeLabels
+  // as-is: Explain still needs those frame labels, and they don't change
+  // just because k did.
+  async function resizeFeedbackSearch(queryVector, k) {
+    if (!currentVideoName || !lastSearchQuery || !queryVector) return;
+
+    const processing = showProcessingToast('Updating search with feedback');
+
+    try {
+      const res = await fetch('/api/feedback', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          video_name: currentVideoName,
+          query: lastSearchQuery,
+          k,
+          query_vector: queryVector,
+        }),
+      });
+      const data = await res.json();
+
+      if (!res.ok || data.error) {
+        processing.finish(data.error || 'Feedback failed.', 3000);
+        return;
+      }
+      if (data.message) {
+        processing.finish(data.message, 3000);
+        return;
+      }
+
+      lastSearchK = k;
+      processing.finish('Search updated.');
+      renderFrameResults(data.results || [], lastSearchQuery); // also resets selection
+    } catch (err) {
+      processing.finish('Could not reach the Python backend.', 3000);
+    }
+  }
+
   // ---------------------------------------------------------------------
-  // Explain modal — a gallery of the frames selected as feedback (the
-  // ones ruled out via "Select frames"), each captioned (POST /api/explain
-  // -> server.py -> models/search.py's explain_negative_feedback, the same
-  // CaptionVLMRelevanceFeedback pipeline as
-  // checkpoints/relevance_feedback_checkpoint.py).
+  // Explain modal — a gallery from the last feedback round, captioned
+  // (POST /api/explain -> server.py -> models/search.py's explain_feedback,
+  // the same CaptionVLMRelevanceFeedback pipeline as
+  // checkpoints/relevance_feedback_checkpoint.py):
+  //   - "Kept" (positive) only shows frames that had a bounding box drawn
+  //     on them, captioned from ONLY that box's crop -- a positive frame
+  //     with no box was just left unselected, not a specific enough
+  //     signal to explain.
+  //   - "Ruled out" (negative) shows every negative frame regardless,
+  //     falling back to the whole frame when it has no box -- a negative
+  //     selection is itself a deliberate, specific-enough signal.
+  // Either way, a frame with boxes is shown here with them drawn over it
+  // (renderBoxesOntoImage, same as the result-card thumbnails).
   // ---------------------------------------------------------------------
 
   explainBtn.addEventListener('click', () => {
@@ -832,7 +1206,7 @@
     // Already captioned this feedback round -- reopen instantly from
     // memory instead of re-running LLaVA for the same images.
     if (explainCache) {
-      renderExplainGallery(explainCache.negative);
+      renderExplainGallery(explainCache);
       explainModal.hidden = false;
       return;
     }
@@ -852,7 +1226,9 @@
         body: JSON.stringify({
           video_name: currentVideoName,
           query: lastSearchQuery,
+          positive_labels: lastFeedback.positiveLabels,
           negative_labels: lastFeedback.negativeLabels,
+          boxes: lastFeedback.boxesByLabel,
         }),
       });
       data = await res.json();
@@ -866,8 +1242,8 @@
       return;
     }
 
-    explainCache = { negative: data.negative || [] };
-    renderExplainGallery(explainCache.negative);
+    explainCache = { positive: data.positive || [], negative: data.negative || [] };
+    renderExplainGallery(explainCache);
   }
 
   function renderExplainMessage(message) {
@@ -878,35 +1254,60 @@
     explainModalBody.appendChild(p);
   }
 
-  function renderExplainGallery(negative) {
+  function renderExplainGallery({ positive, negative }) {
     explainModalBody.innerHTML = '';
 
-    if (!negative.length) {
-      renderExplainMessage('No negative feedback to explain.');
+    if (!positive.length && !negative.length) {
+      renderExplainMessage('No feedback to explain.');
       return;
     }
 
+    if (positive.length) {
+      explainModalBody.appendChild(buildExplainSection('Kept (bounding boxes)', 'positive', positive));
+    }
+    if (negative.length) {
+      explainModalBody.appendChild(buildExplainSection('Ruled out', 'negative', negative));
+    }
+  }
+
+  function buildExplainSection(title, kind, items) {
+    const section = document.createElement('div');
+    section.className = `explain-section explain-section-${kind}`;
+
+    const heading = document.createElement('h3');
+    heading.className = 'explain-section-title';
+    heading.textContent = title;
+    section.appendChild(heading);
+
     const gallery = document.createElement('div');
     gallery.className = 'explain-gallery';
+    for (const item of items) {
+      gallery.appendChild(buildExplainCard(item));
+    }
+    section.appendChild(gallery);
 
-    for (const item of negative) {
-      const card = document.createElement('div');
-      card.className = 'explain-card';
+    return section;
+  }
 
-      const img = document.createElement('img');
-      img.src = item.url;
-      img.alt = item.label;
+  function buildExplainCard(item) {
+    const card = document.createElement('div');
+    card.className = 'explain-card';
 
-      const caption = document.createElement('div');
-      caption.className = 'explain-caption';
-      caption.textContent = item.caption;
+    const img = document.createElement('img');
+    img.alt = item.label;
+    img.src = item.url;
+    card.appendChild(img);
 
-      card.appendChild(img);
-      card.appendChild(caption);
-      gallery.appendChild(card);
+    if (item.boxes && item.boxes.length) {
+      renderBoxesOntoImage(item.url, item.boxes).then((dataUrl) => { img.src = dataUrl; }).catch(() => {});
     }
 
-    explainModalBody.appendChild(gallery);
+    const caption = document.createElement('div');
+    caption.className = 'explain-caption';
+    caption.textContent = item.caption;
+
+    card.appendChild(caption);
+    return card;
   }
 
   function closeExplainModal() {

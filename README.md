@@ -1,11 +1,12 @@
-# VideoSearch GUI
+# VideoSearch
 
 A video search tool built around **VisualReF**, designed to speed up video
 editing: instead of scrubbing through raw footage by hand, you search for a
 moment and jump straight to the matching frames, each tied to a marker on
 the timeline. A relevance-feedback loop lets you refine a search by pointing
-out which of its results missed the mark, and an Explain view shows what
-the model saw in those results.
+out which of its results missed the mark — down to a specific region of a
+frame, via a bounding-box annotator — and an Explain view shows what the
+model saw in those results.
 
 This repository currently holds the interface — player, timeline, markers,
 the search panel, and the relevance-feedback loop — with clearly marked
@@ -13,7 +14,7 @@ hooks for wiring in the real VisualReF-based search backend.
 
 ## Interface
 
-![VideoSearch GUI overview](docs/gui-overview.svg)
+![VideoSearch overview](docs/gui-overview.svg)
 
 *(diagram of the interface layout — not a live screenshot)*
 
@@ -31,8 +32,9 @@ hooks for wiring in the real VisualReF-based search backend.
 | 10 | **Search box** | Query field + search button, disabled until a video is loaded. Submitting an empty query does nothing; a non-empty one runs a real CLIP-based similarity search over the video's FAISS dataset (built by Create FAISS) and returns its k closest frames — see the Results slider. Once a search runs, the box shows that query read-only and the button becomes **New search**; clicking it clears the box back to editable and drops the current results, starting fresh. |
 | 11 | **Search results** | The matching frames, laid out as a horizontally scrolling strip below the player, each showing its timestamp and similarity score. Clicking a result seeks the player to that frame's time. Having results also reveals the action row (14) below. |
 | 12 | **Create FAISS** | Builds a searchable FAISS dataset for the loaded video — extracting shot-boundary frames and encoding them with CLIP — and reuses whatever's already built rather than redoing it. See [ARCHITECTURE.md](ARCHITECTURE.md) for the exact steps it follows and where each file ends up. |
-| 13 | **Results slider** | Sets k, how many frames a search returns — 1 to 50, default 5. Disabled until a video is loaded, and reset to 5 every time a new one is. If a search was already made, releasing the slider on a different value reruns it with the new k — replaying the last Feedback round at that k instead of the plain search, if one is active. |
-| 14 | **Select frames / Feedback / Explain** | The relevance-feedback loop. **Select frames** toggles a mode where clicking result cards marks them; **Feedback** (enabled once at least one is marked) treats those as *negative* signal and the rest of that result set as *positive*, folds their average image embeddings into the query via Rocchio's algorithm, and replaces the results with a fresh search on the updated query. **Explain** (enabled once a Feedback round has run) opens a modal captioning each frame marked negative, so you can see what the model read in the images it moved away from — captioned once per Feedback round and cached, not regenerated on every open. See [ARCHITECTURE.md](ARCHITECTURE.md) for the full request flow. |
+| 13 | **Results slider** | Sets k, how many frames a search returns — 1 to 50, default 5. Disabled until a video is loaded, and reset to 5 every time a new one is. If a search was already made, releasing the slider on a different value reruns it with the new k — resizing the last Feedback round's result set at that k instead of the plain search, if one is active. |
+| 14 | **Select frames / Feedback / Explain** | The relevance-feedback loop. **Select frames** toggles a mode where clicking result cards marks them *negative* (the rest of that result set stands in as *positive*), and reveals each card's annotate button (15). **Feedback** enables once at least one frame is marked negative **or** has a saved bounding box, folds an updated positive/negative signal into the query (see below), and replaces the results with a fresh search on it. **Explain** (enabled once a Feedback round has run) opens a modal captioning that round's frames — every negative frame, and only the positive frames that had a bounding box — so you can see what the model read in the regions that moved the query. Captioned once per Feedback round and cached, not regenerated on every open. See [ARCHITECTURE.md](ARCHITECTURE.md) for the full request flow. |
+| 15 | **Annotate (🖍️)** | Shown on each result card while in "Select frames" mode (hidden once that card is marked negative). Opens a modal with the frame at a larger scale where you can drag out one or more bounding boxes around the specific region(s) that matter, then Save. Saved boxes highlight that card's border green, are burned into its thumbnail, and become a *more specific* feedback signal than the whole frame the next time Feedback runs — see [ARCHITECTURE.md](ARCHITECTURE.md#flow-annotating-a-frame-bounding-boxes). Boxes are temporary: they're cleared once the round that used them (a new search, or a Feedback click) has consumed them. |
 
 ## Getting started
 
@@ -57,6 +59,7 @@ time it's used.
 ## Architecture
 
 File-by-file breakdown, request/response flow for opening a video, building
-a video's FAISS dataset, searching it, running relevance feedback, and
-explaining a feedback round, in-page state, and what's still left as a POC
+a video's FAISS dataset, searching it, annotating a frame with bounding
+boxes, running relevance feedback, and explaining a feedback round, in-page
+state, and what's still left as a POC
 placeholder: see [ARCHITECTURE.md](ARCHITECTURE.md).

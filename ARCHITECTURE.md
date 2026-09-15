@@ -1,4 +1,4 @@
-# VideoSearch GUI — Architecture
+# VideoSearch — Architecture
 
 A minimal video editor / search UI: static front-end + a single-file Python
 backend (`server.py`), plus a small `models/` package it calls into for
@@ -11,20 +11,22 @@ FAISS datasets and, for Explain, runs a captioning VLM.
 
 | File | Role |
 |---|---|
-| [index.html](index.html) | Page structure: player, controls, timeline, search panel, result actions, Explain modal |
-| [style.css](style.css) | Dark theme, layout (player top half, search strip below), result-action buttons, modal |
-| [app.js](app.js) | All front-end behavior — player, timeline/hover-preview, pins, keyboard shortcuts, search wiring (incl. the locked/"New search" box state), Create FAISS button, Select frames/Feedback/Explain wiring |
-| [server.py](server.py) | Serves the static files, stores/reuses uploaded videos under `database/`, exposes `/api/search`, `/api/feedback`, `/api/explain`, `/api/videos`, `/api/extract-frames`, `/api/pins` |
+| [index.html](index.html) | Page structure: player, controls, timeline, search panel, result actions, annotate modal, Explain modal |
+| [style.css](style.css) | Dark theme, layout (player top half, search strip below), result-action buttons, result-card highlight states (green = has boxes, red = marked negative), annotate modal, Explain modal |
+| [app.js](app.js) | All front-end behavior — player, timeline/hover-preview, pins, keyboard shortcuts, search wiring (incl. the locked/"New search" box state), Create FAISS button, Select frames/Feedback/Explain wiring, the bounding-box annotate modal and drag-to-draw canvas |
+| [server.py](server.py) | Serves the static files, stores/reuses uploaded videos under `database/`, exposes `/api/search`, `/api/feedback`, `/api/explain`, `/api/videos`, `/api/extract-frames`, `/api/pins`, `/api/annotations` |
 | [models/frame_extractor.py](models/frame_extractor.py) | Reads a video's `*_shot_boundaries_datamodel.json` and saves one `.jpg` per shot-boundary `dimension_idx` into `frames/` next to the video |
 | [models/write_faiss_index.py](models/write_faiss_index.py) | Encodes a folder of frames with a VLM (CLIP by default) and writes/loads the resulting FAISS index; also the standalone `write_faiss_index.py` CLI for building an index over an arbitrary image folder |
-| [models/search.py](models/search.py) | `search_frames()` embeds a text query and searches a video's FAISS index for the `k` most similar frames (cosine similarity); `feedback_search_frames()` re-runs that search after folding relevance feedback into the query; `explain_negative_feedback()` captions a feedback round's negative frames for the Explain modal |
-| [models/relevance_feedback.py](models/relevance_feedback.py) | `RocchioUpdate` (the `alpha*query + beta*positive - gamma*negative` query-update math); `ImageEmbeddingRelevanceFeedback` (averages retrieval-space image embeddings — what `feedback_search_frames` actually uses to update the query); `CaptionVLMRelevanceFeedback` (captions images with a VLM and embeds the captions — used by `explain_negative_feedback` and the checkpoint, not by the live query update); `whole_image_box()` helper for treating a whole image as one fragment; `ImageBasedVLMRelevanceFeedback` (extracts annotated image fragments — defined but not currently wired into any flow) |
+| [models/annotation.py](models/annotation.py) | Reads/writes `<video name>_annotations.json`, the bounding-box "memory" file: `load_annotations()`/`save_annotations()`, `get_boxes()`/`save_boxes()` for one frame, `clear_annotations()` to drop the whole file once a round has consumed it |
+| [models/search.py](models/search.py) | `search_frames()` embeds a text query and searches a video's FAISS index for the `k` most similar frames (cosine similarity); `compute_feedback_query_vector()` folds relevance feedback (whole frames and/or bounding-box crops) into the query, weighted per the formula below; `search_with_vector()` re-searches the index with an already-computed vector (what resizing `k` reuses); `explain_feedback()` captions a feedback round's frames — every negative one, and only the positive ones with a saved box — for the Explain modal |
+| [models/relevance_feedback.py](models/relevance_feedback.py) | `RocchioUpdate` (the original `alpha*query + beta*positive - gamma*negative` query-update math — still used by `checkpoints/relevance_feedback_checkpoint.py`; the live app's `compute_feedback_query_vector` extends this formula and applies it directly rather than through this class, see below); `ImageEmbeddingRelevanceFeedback` (embeds and averages retrieval-space image embeddings — `embed_average()` computes one group's average, e.g. "box crops from positive frames", so the live query update can combine several differently-weighted groups); `CaptionVLMRelevanceFeedback` (captions images with a VLM and embeds the captions — used by `explain_feedback` and the checkpoint, not by the live query update); `crop_annotation_boxes()` crops+resizes a frame's saved boxes to the model's input size; `whole_image_box()` helper for treating a whole image as one fragment; `ImageBasedVLMRelevanceFeedback` (extracts annotated image fragments — defined but not currently wired into any flow) |
 | [models/configs.py](models/configs.py), [models/clip.py](models/clip.py), [models/siglip.py](models/siglip.py), [models/llava.py](models/llava.py), [models/vlm_wrapper.py](models/vlm_wrapper.py), [models/utils.py](models/utils.py) | VLM model/processor wrappers (CLIP, SigLIP, LLaVA) that `write_faiss_index.py` and `search.py` pick between via `model_family` |
-| [checkpoints/vlm_checkpoint.py](checkpoints/vlm_checkpoint.py), [checkpoints/relevance_feedback_checkpoint.py](checkpoints/relevance_feedback_checkpoint.py) | Standalone, offline-image scripts proving the embedding/captioning/Rocchio pipeline actually works (cosine similarity between matching text/images; relevance feedback closing the gap between images marked Relevant vs Irrelevant) — not part of the running app |
+| [checkpoints/vlm_checkpoint.py](checkpoints/vlm_checkpoint.py), [checkpoints/relevance_feedback_checkpoint.py](checkpoints/relevance_feedback_checkpoint.py) | Standalone, offline-image scripts proving the embedding/captioning/Rocchio pipeline actually works (cosine similarity between matching text/images; relevance feedback closing the gap between images marked Relevant vs Irrelevant) — not part of the running app, and unaffected by the live app's extended query-update formula |
 | `requirements.txt` | pip dependencies for `server.py` and the `models/` package (torch, transformers, faiss-cpu, opencv-python-headless, ...) |
 | `database/<video name>/<file>` | On-disk reference copy of each opened video (created on first open, reused after) |
 | `database/<video name>/<video name>.faiss`, `..._id_map.json` | FAISS dataset built by the Create FAISS button — index + id→path lookup, saved next to the video |
 | `database/<video name>/frames/` | Shot-boundary frames extracted from the video, named `frame_<dimension_idx>.jpg` |
+| `database/<video name>/<video name>_annotations.json` | Bounding boxes saved by the annotate modal, keyed by frame label — deliberately short-lived (see "Flow: annotating a frame" below), so this file is usually empty or absent |
 
 ## Component overview
 
@@ -43,16 +45,19 @@ graph TD
         EXPLAIN["POST /api/explain\nhandle_explain()"]
         UPLOAD["POST /api/videos\nfind_existing_video() / save"]
         EXTRACT["POST /api/extract-frames\nhandle_extract_frames()"]
+        ANNOT_GET["GET /api/annotations\nhandle_get_annotations()"]
+        ANNOT_POST["POST /api/annotations\nhandle_save_annotations()"]
     end
 
     subgraph "models/"
         FE["frame_extractor.py\nextract_frames_from_video()"]
         WFI["write_faiss_index.py\nbuild_index_for_frames()"]
-        SRCH["search.py\nsearch_frames() / feedback_search_frames()\nexplain_negative_feedback()"]
-        RFB["relevance_feedback.py\nRocchioUpdate\nImageEmbeddingRelevanceFeedback\nCaptionVLMRelevanceFeedback"]
+        SRCH["search.py\nsearch_frames()\ncompute_feedback_query_vector()\nsearch_with_vector()\nexplain_feedback()"]
+        RFB["relevance_feedback.py\nRocchioUpdate\nImageEmbeddingRelevanceFeedback\nCaptionVLMRelevanceFeedback\ncrop_annotation_boxes()"]
+        ANNOT["annotation.py\nload/save/get/clear_annotations()"]
     end
 
-    DB[("database/<video name>/\nvideo, json, frames/, .faiss")]
+    DB[("database/<video name>/\nvideo, json, frames/, .faiss, _annotations.json")]
 
     JS -- "GET /" --> STATIC
     JS -- "GET video src (Range)" --> RANGE
@@ -61,17 +66,25 @@ graph TD
     JS -- "POST /api/explain\n(Explain click)" --> EXPLAIN
     JS -- "POST /api/videos" --> UPLOAD
     JS -- "POST /api/extract-frames\n(Create FAISS click)" --> EXTRACT
+    JS -- "GET /api/annotations\n(annotate modal open)" --> ANNOT_GET
+    JS -- "POST /api/annotations\n(annotate modal Save)" --> ANNOT_POST
     RANGE --> DB
     UPLOAD --> DB
     EXTRACT --> FE
     EXTRACT --> WFI
     SEARCH --> SRCH
+    SEARCH --> ANNOT
     FEEDBACK --> SRCH
+    FEEDBACK --> ANNOT
     EXPLAIN --> SRCH
+    ANNOT_GET --> ANNOT
+    ANNOT_POST --> ANNOT
     SRCH --> RFB
+    SRCH --> ANNOT
     FE --> DB
     WFI --> DB
     SRCH --> DB
+    ANNOT --> DB
 ```
 
 ## Flow: opening a video
@@ -202,7 +215,7 @@ sequenceDiagram
 
     U->>FE: drags the "Results" slider (1-50, default 5)
     alt a Feedback round is active for this query
-        FE->>FE: re-run that feedback round at the new k (see the feedback flow) instead of the plain search
+        FE->>FE: resize that round's result set at the new k (see the feedback flow) instead of the plain search
     else
         FE->>FE: reruns the last non-empty search with the new k
     end
@@ -247,13 +260,73 @@ Notes:
   as environment variables *before* importing anything that pulls in
   torch/faiss — that has to happen at the very top of the file, since OpenMP
   reads them at library-load time.
+- `handle_search()` also calls `clear_annotations()` on every successful
+  search — see "Flow: annotating a frame" below for why bounding boxes are
+  scoped to one round rather than persisted indefinitely.
+
+## Flow: annotating a frame (bounding boxes)
+
+`.annotate-btn` (🖍️) click handler in [app.js](app.js) → `openAnnotateTool()`
+→ `GET /api/annotations` to preload existing boxes → drag-to-draw on the
+modal's canvas → `annotateSaveBtn` click → `POST /api/annotations` →
+`handle_save_annotations()` in [server.py](server.py) → `models/annotation.py`:
+
+```mermaid
+sequenceDiagram
+    participant U as User
+    participant FE as app.js
+    participant BE as server.py
+    participant M as models/annotation.py
+    participant FS as database/<video name>/ (disk)
+
+    Note over FE: Only visible while "Select frames" mode is on,\nand hidden on a card once it's marked negative
+    U->>FE: clicks 🖍️ on a result card
+    FE->>FE: openAnnotateTool() — shows the frame at a larger scale in a modal
+    FE->>BE: GET /api/annotations?video_name=&label=<frame label>
+    BE->>M: get_boxes(video_path, video_name, label)
+    M->>FS: read <video name>_annotations.json (create empty if missing)
+    M-->>BE: [{ id, x, y, width, height }, ...] (fractions of the frame's own size)
+    BE-->>FE: { label, boxes }
+    FE->>FE: render any existing boxes over the frame
+
+    U->>FE: drags on the frame to draw a box (drops it if too small — an accidental click)
+    U->>FE: clicks "Save"
+    FE->>BE: POST /api/annotations { video_name, label, boxes }
+    BE->>M: save_boxes(video_path, video_name, label, boxes) — replaces the full list for that label
+    M->>FS: write <video name>_annotations.json
+    BE-->>FE: { label, boxes }
+    FE->>FE: burn the boxes into that card's thumbnail (canvas), highlight its border green,\nclose the modal
+```
+
+Notes:
+
+- Boxes are stored as **fractions** of the frame's own width/height (`x`,
+  `y`, `width`, `height`, all 0-1), not pixels — resolution-independent, so
+  they stay correct whether read back for the small result-card thumbnail
+  or the larger annotate-modal image.
+- A card's green highlight and its baked-in thumbnail both come from the
+  same client-side `renderBoxesOntoImage()` (draws the clean frame to an
+  offscreen canvas, strokes each box, exports a data URL) — the server
+  never renders an annotated image file, it only ever stores/returns box
+  coordinates.
+- **Boxes are temporary, on purpose**: `handle_search()` and
+  `handle_feedback()` both call `clear_annotations()` once they've run —
+  see the next two sections — so `<video name>_annotations.json` only ever
+  holds boxes drawn against whatever result set is *currently* on screen.
+  Reopening the annotate modal on a frame from a stale round finds nothing
+  saved for it.
+- `POST /api/feedback`'s response carries back whichever boxes it used
+  (`boxes: {label: [...]}`) before clearing them, and the front end caches
+  that in `lastFeedback.boxesByLabel` — so a later Explain click (or a
+  k-slider resize) still has what it needs even though the file itself is
+  empty by then.
 
 ## Flow: relevance feedback (Select frames + Feedback buttons)
 
 `selectFramesBtn`/`feedbackBtn` click handlers in [app.js](app.js) →
 `runFeedback()` → `performFeedbackSearch()` → `POST /api/feedback` →
 `handle_feedback()` in [server.py](server.py) →
-`search.feedback_search_frames()`:
+`search.compute_feedback_query_vector()` + `search.search_with_vector()`:
 
 ```mermaid
 sequenceDiagram
@@ -264,42 +337,104 @@ sequenceDiagram
     participant FS as database/<video name>/ (disk)
 
     U->>FE: clicks "Select frames"
-    FE->>FE: selectFramesMode = true — clicking a result card now toggles its selection\ninstead of seeking the player
-    U->>FE: clicks one or more result cards
-    FE->>FE: selectedFrames.add(card) — "Feedback" enables once at least one is selected
+    FE->>FE: selectFramesMode = true — clicking a result card now toggles its selection\ninstead of seeking the player, and reveals each card's 🖍️ button
+    U->>FE: clicks one or more result cards, and/or draws boxes on some via 🖍️
+    FE->>FE: "Feedback" enables once selectedFrames.size > 0 OR any card has .has-boxes
 
     U->>FE: clicks "Feedback"
     FE->>FE: split the currently displayed labels: selected -> negative_labels,\nthe rest of that same result set -> positive_labels
     FE->>BE: POST /api/feedback { video_name, query, k, positive_labels, negative_labels }
-    BE->>M: feedback_search_frames(video_path, video_name, query, positive_labels, negative_labels, k)
+    BE->>FS: gather boxes_by_label = {label: boxes} for every label that has one (get_boxes)
+    BE->>BE: 400 if negative_labels is empty AND boxes_by_label is empty\n(a lone positive frame with no box is never enough on its own)
+    BE->>M: compute_feedback_query_vector(video_path, video_name, query, positive_labels, negative_labels)
     M->>M: embed_query() — CLIP text embedding, L2-normalized
-    M->>FS: ImageEmbeddingRelevanceFeedback — open + CLIP-embed each positive/negative frame,\naverage each group (no captioning: kept fast for an interactive click)
-    M->>M: RocchioUpdate — updated_query = alpha*query + beta*avg(positive) - gamma*avg(negative), re-normalized
-    M->>FS: faiss index.search() with the updated query vector — same index, no rebuild
+    M->>FS: for each label, get_boxes() decides whole frame vs. crops (see below)
+    M->>M: ImageEmbeddingRelevanceFeedback.embed_average() — one average each for\npositive_specific, positive_generalist, and negative
+    M->>M: updated = alpha*query + beta_specific*positive_specific\n+ beta_generalist*positive_generalist - gamma*negative, re-normalized
+    M-->>BE: updated query vector
+    BE->>M: search_with_vector(video_path, video_name, updated_vector, k)
+    M->>FS: faiss index.search() — same index, no rebuild
     M-->>BE: [{ label, path, frame_idx, time, score }, ...]
-    BE-->>FE: { query, results: [...] }
+    BE->>FS: clear_annotations() — the boxes above have now been consumed
+    BE-->>FE: { query, results: [...], query_vector, boxes: boxes_by_label }
     FE->>FE: renderFrameResults() — replaces the grid, resets selection
-    FE->>FE: lastFeedback = { positiveLabels, negativeLabels } (kept for the k slider and Explain)\nexplainCache = null (any cached Explain captions are now stale)
+    FE->>FE: lastFeedback = { positiveLabels, negativeLabels, queryVector, boxesByLabel }\n(kept for the k slider and Explain) — explainCache = null (stale)
 ```
+
+### How a label becomes "whole frame" vs. "box crops"
+
+For every `positive_labels`/`negative_labels` entry, `compute_feedback_query_vector`
+asks `get_boxes()` whether that frame has saved boxes:
+
+- **No boxes** → the whole frame image is used, same as before boxes existed.
+- **Has boxes** → the whole frame is dropped entirely. Each box is cropped
+  out of the *original* image and resized to the model's input size
+  (`crop_annotation_boxes()`), and each crop counts as its own sample —
+  multiple boxes on one frame contribute multiple samples, not one pooled
+  one. A box keeps the polarity of the label it was drawn on: a box on a
+  positive frame is a positive sample, a box on a negative frame a
+  negative one.
+
+On the **positive** side, those two cases are kept as two *separate*
+averages — `positive_specific` (box crops) and `positive_generalist` (whole
+frames) — because a box is a much more specific signal than "somewhere in
+this frame" and is weighted accordingly (see below). The **negative** side
+stays a single pooled average of whatever whole frames + box crops it has,
+weighted by one `gamma` — it isn't split by specificity.
+
+### Query-update formula: original vs. adopted
+
+`RocchioUpdate` in [models/relevance_feedback.py](models/relevance_feedback.py)
+still implements the textbook, one-term-per-side formula (unchanged, and
+still what `checkpoints/relevance_feedback_checkpoint.py` uses):
+
+```
+updated_query = alpha·query + beta·avg(positive) − gamma·avg(negative)
+```
+
+The live app's `compute_feedback_query_vector` computes an extended version
+of that same formula directly (not through `RocchioUpdate`, since it now
+needs two positive terms instead of one), splitting `beta` into two weights
+by how specific the positive signal is:
+
+```
+updated_query = alpha·query
+              + beta_specific·avg(positive_specific)      (box crops)
+              + beta_generalist·avg(positive_generalist)  (whole frames)
+              − gamma·avg(negative)
+```
+
+Defaults: `alpha=0.8`, `beta_specific=0.4`, `beta_generalist=0.15`,
+`gamma=0.3` — `alpha` and `gamma` unchanged from the original formula;
+`beta_specific > beta_generalist` so a region the user explicitly boxed
+pulls the query harder than a frame merely left unselected. Whichever
+positive term has nothing to average (no boxed frames, or no unboxed ones)
+is simply omitted rather than treated as zero.
 
 Notes:
 
 - Feedback is stateless per click: each round recomputes the update from
-  the *original* (locked) query text plus whichever frames are currently
-  marked — it doesn't compound across successive rounds.
+  the *original* (locked) query text plus whichever frames/boxes are
+  currently marked — it doesn't compound across successive rounds.
 - The search box itself never changes: it keeps showing the original
   locked query throughout, since feedback only changes which frames come
   back, not what's displayed as "the query".
-- `/api/feedback` returns 400 if `query` or `negative_labels` is empty —
-  the front end already guards this (`feedbackBtn` stays disabled until at
-  least one frame is selected), so this is mostly a safety net for direct
-  API use.
+- `/api/feedback` returns 400 if `query` is empty, or if `negative_labels`
+  is empty **and** no label has a saved box — the front end already guards
+  this (`feedbackBtn` stays disabled until one of those is true), so this
+  is mostly a safety net for direct API use.
+- Resizing `k` (the Results slider) on an active feedback round does *not*
+  replay this whole computation — [app.js](app.js) resends the
+  `query_vector` this round's response carried, and `handle_feedback()`
+  routes straight to `search_with_vector()`, skipping labels/boxes
+  entirely. This matters because the boxes behind that round may already
+  be gone (`clear_annotations()` above) by the time the slider moves.
 
 ## Flow: explaining a feedback round (Explain button)
 
 `explainBtn` click handler in [app.js](app.js) → `openExplainModal()` →
 `POST /api/explain` → `handle_explain()` in [server.py](server.py) →
-`search.explain_negative_feedback()`:
+`search.explain_feedback()`:
 
 ```mermaid
 sequenceDiagram
@@ -307,32 +442,46 @@ sequenceDiagram
     participant FE as app.js
     participant BE as server.py
     participant M as models/search.py + relevance_feedback.py
-    participant FS as database/<video name>/ (disk)
 
     U->>FE: clicks "Explain"
     alt captions already cached for this feedback round
-        FE->>FE: renderExplainGallery(explainCache.negative) — reopens instantly, no request
+        FE->>FE: renderExplainGallery(explainCache) — reopens instantly, no request
     else first Explain click since the last Feedback round
         FE->>FE: show modal with a "Generating captions..." placeholder
-        FE->>BE: POST /api/explain { video_name, query, negative_labels: lastFeedback.negativeLabels }
-        BE->>M: explain_negative_feedback(video_path, query, negative_labels)
-        M->>FS: CaptionVLMRelevanceFeedback — whole_image_box() per frame, captioned by a small\nLLaVA variant (llava-hf/llava-interleave-qwen-0.5b-hf), not the app's default 7B model
+        FE->>BE: POST /api/explain { video_name, query, positive_labels, negative_labels,\nboxes: lastFeedback.boxesByLabel }
+        BE->>M: explain_feedback(video_path, query, positive_labels, negative_labels, boxes_by_label)
+        M->>M: positive_labels filtered down to only those WITH boxes\n(a positive frame with none isn't specific enough to caption)
+        M->>M: CaptionVLMRelevanceFeedback, once per side — a label with boxes captions\nONLY its box crop(s); a label with none (negative side only) captions the whole frame.\nSmall LLaVA variant (llava-hf/llava-interleave-qwen-0.5b-hf), not the app's default 7B model
         M->>M: truncate each caption to 25 words (the prompt asks for it,\nbut this small model doesn't reliably honor it on its own)
-        M-->>BE: [{ label, caption }, ...]
-        BE-->>FE: { query, negative: [{ label, url, caption }, ...] }
-        FE->>FE: explainCache = { negative } — reused by any Explain click\nuntil the next Feedback round\nrenderExplainGallery() — one card per frame: image + caption below it
+        M-->>BE: { positive: [{label, caption, boxes}, ...], negative: [...] }
+        BE-->>FE: { query, positive: [{ label, url, caption, boxes }, ...], negative: [...] }
+        FE->>FE: explainCache = { positive, negative } — reused by any Explain click\nuntil the next Feedback round
+        FE->>FE: renderExplainGallery() — a "Kept (bounding boxes)" section and a "Ruled out" section;\nany entry with boxes gets them burned into its image (renderBoxesOntoImage) before display
     end
 ```
 
 Notes:
 
+- **Positive vs. negative aren't explained symmetrically.** Negative always
+  explains every frame in `negative_labels` (falling back to the whole
+  frame when a label has no box), because a negative selection is itself a
+  deliberate, specific-enough signal on its own. Positive only explains
+  labels that have a saved box — a frame merely left unselected isn't a
+  specific enough signal to caption meaningfully, so it's dropped from the
+  gallery rather than captioned as a whole frame.
+- `boxes_by_label` here comes from the request body (`lastFeedback.boxesByLabel`
+  on the front end), not a fresh disk read — by the time Explain runs, the
+  Feedback round that produced these labels has typically already cleared
+  `<video name>_annotations.json` (see "Flow: relevance feedback"), so
+  Explain reuses the boxes that round's own response already carried
+  instead of finding nothing on disk.
 - Purely explanatory: these captions are never fed back into the query —
   the actual update (previous section) is computed from raw CLIP image
   embeddings, not text.
 - `explainCache` is invalidated at exactly the points `lastFeedback`
   changes: a new Feedback round, a fresh search, or "New search" — so it
-  always reflects exactly one feedback round's negative frames, and
-  reopening Explain without a new Feedback round costs nothing.
+  always reflects exactly one feedback round, and reopening Explain without
+  a new Feedback round costs nothing.
 - The lightweight captioning model is a deliberate choice, not the
   default: loading and running `models/configs.py`'s default 7B LLaVA for
   this took multiple minutes end-to-end on this project's dev hardware
@@ -361,14 +510,22 @@ Notes:
 - `selectFramesMode` / `selectedFrames`: whether clicking a result card
   toggles its selection (vs. seeking the player), and the set of currently
   selected cards — cleared by `resetSelection()` on every new result set.
-- `lastFeedback`: `{ positiveLabels, negativeLabels }` from the last
-  applied Feedback round, or `null` if none is active for the current
-  query. Also what gates the Explain button and what the k slider replays
-  instead of a plain search when set.
-- `explainCache`: `{ negative }` — the last `/api/explain` response,
-  reused so reopening Explain without a new Feedback round doesn't re-run
-  the captioning model. Invalidated everywhere `lastFeedback` is
-  reassigned.
+  Selecting/unselecting also toggles each card's `.selected` (red) CSS
+  class, independent of its `.has-boxes` (green) class below.
+- `annotateState`: `{ card, label, url, boxes, nextId }` for whichever
+  frame is currently open in the annotate modal, or `null` while it's
+  closed — `url`/`boxes` seed the modal from `GET /api/annotations`, and
+  `nextId` is a local counter for newly-drawn boxes before they're saved.
+- `lastFeedback`: `{ positiveLabels, negativeLabels, queryVector, boxesByLabel }`
+  from the last applied Feedback round, or `null` if none is active for the
+  current query. Also what gates the Explain button; `queryVector` is what
+  the k slider resends to resize the round without recomputing it, and
+  `boxesByLabel` is what Explain sends so it doesn't need the (likely
+  already-cleared) annotations file.
+- `explainCache`: `{ positive, negative }` — the last `/api/explain`
+  response, reused so reopening Explain without a new Feedback round
+  doesn't re-run the captioning model. Invalidated everywhere `lastFeedback`
+  is reassigned.
 
 ## Keyboard shortcuts
 
@@ -391,7 +548,11 @@ Both are ignored while focus is on a text input (e.g. the search box).
 - Relevance feedback doesn't compound or persist: each Feedback click
   recomputes the update from the original query text plus whatever's
   currently marked, and nothing survives a fresh search or page reload.
-- Explain only covers the frames marked negative in the last Feedback
-  round — there's no equivalent view for the positive side, and no
-  standalone way to caption an image outside that flow.
+- Bounding boxes are intentionally single-round, not a permanent per-video
+  annotation store: `clear_annotations()` drops them once the search or
+  feedback round they were drawn for has consumed them, so there's no way
+  to keep a library of annotated frames across rounds or sessions.
+- Explain's positive side only covers frames that have a bounding box —
+  there's no whole-frame explanation for a positive frame with none, and no
+  standalone way to caption an image outside the Feedback/Explain flow.
 - No authentication, no HTTPS — intended for local use only.

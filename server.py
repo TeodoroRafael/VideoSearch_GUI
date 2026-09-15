@@ -12,7 +12,11 @@ folder and exposes:
                                   returned as
                                   { query, results: [{ label, time, score, url }] }.
                                   Empty results carry a "message" when there's
-                                  no video / no FAISS dataset built yet.
+                                  no video / no FAISS dataset built yet. Also
+                                  clears that video's annotations memory file
+                                  (see /api/annotations) -- boxes only apply
+                                  to the result set they were drawn against,
+                                  and this search replaces it with a new one.
   POST /api/feedback           - relevance feedback on a previous search's
                                   result set. Given {video_name, query, k,
                                   positive_labels, negative_labels} (labels
@@ -21,19 +25,57 @@ folder and exposes:
                                   set in positive_labels), folds their average
                                   image embeddings into the query via
                                   Rocchio's algorithm (models/search.py's
-                                  feedback_search_frames) and re-searches the
-                                  FAISS index with the updated query. Same
-                                  response shape as GET /api/search.
-  POST /api/explain             - explains a previous feedback round's
-                                  negative_labels: given {video_name, query,
-                                  negative_labels}, captions each of those
-                                  frames (models/search.py's
-                                  explain_negative_feedback) and returns
-                                  { query, negative: [{ label, url, caption }] }
-                                  for the "Explain" gallery. Purely
+                                  compute_feedback_query_vector) and
+                                  re-searches the FAISS index with the
+                                  updated query. Response is the same shape
+                                  as GET /api/search plus query_vector (the
+                                  updated query embedding, as a plain float
+                                  list). Requires at least one
+                                  negative_labels entry OR a bounding box
+                                  saved (POST /api/annotations) on some
+                                  frame in positive_labels / negative_labels
+                                  -- otherwise 400s. Also returns boxes (the
+                                  {label: [boxes...]} used, for any label
+                                  that had one) and clears the annotations
+                                  memory file once those boxes have been
+                                  folded into the updated query, same as
+                                  GET /api/search -- so resizing k on this
+                                  same round (the GUI's k-slider) sends
+                                  {..., query_vector} instead of re-sending
+                                  positive_labels/negative_labels: that
+                                  resends the vector this call returned and
+                                  just re-searches at the new k
+                                  (models/search.py's search_with_vector),
+                                  which doesn't need the boxes to still
+                                  exist. The GUI's "Explain" likewise resends
+                                  this call's boxes rather than re-reading
+                                  them, for the same reason.
+  POST /api/explain             - explains a previous feedback round: given
+                                  {video_name, query, positive_labels,
+                                  negative_labels, boxes} (boxes is the
+                                  {label: [boxes...]} POST /api/feedback's
+                                  response carried for that round -- the
+                                  memory file itself is typically already
+                                  empty by now), captions frames
+                                  (models/search.py's explain_feedback) and
+                                  returns { query, positive: [...],
+                                  negative: [...] } for the "Explain"
+                                  gallery, each entry
+                                  { label, url, caption, boxes }. A frame
+                                  with boxes is captioned from ONLY its box
+                                  crop(s) -- what the user specifically
+                                  circled -- instead of the whole frame; the
+                                  GUI draws those boxes over the frame in
+                                  the gallery. positive only includes
+                                  labels that have boxes (a positive frame
+                                  with none isn't a specific enough signal
+                                  to explain); negative includes every
+                                  label regardless, falling back to the
+                                  whole frame when it has no box. Purely
                                   explanatory: the actual query update (see
-                                  /api/feedback) uses raw image embeddings,
-                                  not these captions.
+                                  /api/feedback)
+                                  uses raw image embeddings, not these
+                                  captions.
   POST /api/videos             - receives an opened video, stores it under
                                   database/<video name>/ and reports back
                                   the path to use as the reference copy.
@@ -60,6 +102,24 @@ folder and exposes:
                                   in that video's memory file.
   DELETE /api/pins?video_name=<name>&id=<id>
                                 - removes that pin from the memory file.
+  GET    /api/annotations?video_name=<name>&label=<label>
+                                - reads (creating if missing)
+                                  database/<video name>/<video name>_annotations.json,
+                                  the bounding-box "memory" file, and returns
+                                  { label, boxes: [{ id, x, y, width, height }] }
+                                  for that one frame (x/y/width/height are
+                                  fractions of the frame's own size, 0-1).
+  GET    /api/annotations?video_name=<name>
+                                - (label omitted) returns the whole memory
+                                  file instead of one frame:
+                                  { annotations: { <label>: [boxes...] } } --
+                                  used to mark which of the current search
+                                  results already have boxes saved, so the
+                                  Feedback button can enable itself without
+                                  requiring a negative selection.
+  POST   /api/annotations      - given {video_name, label, boxes}, replaces
+                                  the stored box list for that frame in the
+                                  memory file (an empty list drops the entry).
 
 Run:
     python3 server.py
@@ -94,8 +154,15 @@ from models.frame_extractor import (
     get_video_fps,
     has_extracted_frames,
 )
+from models.annotation import clear_annotations, get_boxes, load_annotations, save_boxes
 from models.pins import build_pin_record, delete_pin, load_pins, pin_time_seconds, upsert_pin
-from models.search import explain_negative_feedback, feedback_search_frames, frame_path_for_label, search_frames
+from models.search import (
+    compute_feedback_query_vector,
+    explain_feedback,
+    frame_path_for_label,
+    search_frames,
+    search_with_vector,
+)
 from models.write_faiss_index import build_index_for_frames, has_faiss_index
 
 PORT = 8000
@@ -149,6 +216,8 @@ class Handler(SimpleHTTPRequestHandler):
             self.handle_search(parsed)
         elif parsed.path == "/api/pins":
             self.handle_get_pins(parsed)
+        elif parsed.path == "/api/annotations":
+            self.handle_get_annotations(parsed)
         elif self.headers.get("Range") and self.handle_range_request():
             pass
         else:
@@ -218,6 +287,8 @@ class Handler(SimpleHTTPRequestHandler):
             self.handle_feedback()
         elif parsed.path == "/api/explain":
             self.handle_explain()
+        elif parsed.path == "/api/annotations":
+            self.handle_save_annotations()
         else:
             self.send_error(404)
 
@@ -250,6 +321,10 @@ class Handler(SimpleHTTPRequestHandler):
             return
 
         matches = search_frames(str(video_path), video_name, query, k=k)
+        # A fresh search starts a new round -- boxes drawn against whatever
+        # was on screen before no longer refer to anything the user can
+        # still act on, so the annotations memory file resets with it.
+        clear_annotations(str(video_path), video_name)
         self.respond_json({"query": query, "results": self.matches_to_results(matches)})
 
     def matches_to_results(self, matches):
@@ -275,6 +350,7 @@ class Handler(SimpleHTTPRequestHandler):
         video_name = sanitize_name(payload.get("video_name", ""))
         positive_labels = payload.get("positive_labels") or []
         negative_labels = payload.get("negative_labels") or []
+        query_vector = payload.get("query_vector")
 
         try:
             k = int(payload.get("k"))
@@ -285,9 +361,6 @@ class Handler(SimpleHTTPRequestHandler):
         if not query:
             self.respond_json({"error": "Missing query."}, status=400)
             return
-        if not negative_labels:
-            self.respond_json({"error": "Select at least one frame to give feedback on."}, status=400)
-            return
 
         video_dir = DATABASE_DIR / video_name
         video_path = find_existing_video(video_dir) if video_dir.is_dir() else None
@@ -295,15 +368,58 @@ class Handler(SimpleHTTPRequestHandler):
             self.respond_json({"query": query, "results": [], "message": NO_DATASET_MESSAGE})
             return
 
-        matches = feedback_search_frames(
+        # Resizing an already-computed feedback round (the k-slider): the
+        # GUI resends the query_vector that round's initial /api/feedback
+        # call returned, so this just re-searches at the new k -- no need
+        # to recompute from positive_labels/negative_labels, whose boxes
+        # (if any) clear_annotations may have already deleted below.
+        if query_vector is not None:
+            matches = search_with_vector(str(video_path), video_name, query_vector, k=k)
+            self.respond_json({
+                "query": query,
+                "results": self.matches_to_results(matches),
+                "query_vector": query_vector,
+            })
+            return
+
+        # A negative selection isn't the only way to give feedback anymore --
+        # a bounding box on any frame in the current result set (drawn via
+        # the annotate tool) is its own positive signal, so it's enough on
+        # its own even with nothing marked negative.
+        boxes_by_label = {
+            label: boxes
+            for label in positive_labels + negative_labels
+            for boxes in [get_boxes(str(video_path), video_name, label)]
+            if boxes
+        }
+        if not negative_labels and not boxes_by_label:
+            self.respond_json(
+                {"error": "Select at least one frame, or draw a bounding box, to give feedback on."},
+                status=400,
+            )
+            return
+
+        updated_query_vector = compute_feedback_query_vector(
             str(video_path),
             video_name,
             query,
             positive_labels=positive_labels,
             negative_labels=negative_labels,
-            k=k,
         )
-        self.respond_json({"query": query, "results": self.matches_to_results(matches)})
+        matches = search_with_vector(str(video_path), video_name, updated_query_vector[0].tolist(), k=k)
+        # The boxes (if any) have already been folded into this round's
+        # query above -- clear them so they don't also apply to whatever
+        # search or feedback round comes next. boxes_by_label (gathered
+        # above, before the clear) still reaches the GUI in this response
+        # so a later "Explain" click can caption from them even though the
+        # memory file itself is now empty.
+        clear_annotations(str(video_path), video_name)
+        self.respond_json({
+            "query": query,
+            "results": self.matches_to_results(matches),
+            "query_vector": updated_query_vector[0].tolist(),
+            "boxes": boxes_by_label,
+        })
 
     def handle_explain(self):
         length = int(self.headers.get("Content-Length", 0))
@@ -315,13 +431,15 @@ class Handler(SimpleHTTPRequestHandler):
 
         query = str(payload.get("query", "")).strip()
         video_name = sanitize_name(payload.get("video_name", ""))
+        positive_labels = payload.get("positive_labels") or []
         negative_labels = payload.get("negative_labels") or []
+        boxes_by_label = payload.get("boxes") or {}
 
         if not query:
             self.respond_json({"error": "Missing query."}, status=400)
             return
-        if not negative_labels:
-            self.respond_json({"error": "No negative feedback to explain."}, status=400)
+        if not positive_labels and not negative_labels:
+            self.respond_json({"error": "No feedback to explain."}, status=400)
             return
 
         video_dir = DATABASE_DIR / video_name
@@ -330,16 +448,30 @@ class Handler(SimpleHTTPRequestHandler):
             self.respond_json({"error": "No video loaded for this name."}, status=404)
             return
 
-        explained = explain_negative_feedback(str(video_path), query, negative_labels=negative_labels)
-        negative = [
-            {
-                "label": entry["label"],
-                "caption": entry["caption"],
-                "url": "/" + str(Path(frame_path_for_label(str(video_path), entry["label"])).relative_to(STATIC_DIR)).replace("\\", "/"),
-            }
-            for entry in explained
-        ]
-        self.respond_json({"query": query, "negative": negative})
+        explained = explain_feedback(
+            str(video_path),
+            query,
+            positive_labels=positive_labels,
+            negative_labels=negative_labels,
+            boxes_by_label=boxes_by_label,
+        )
+
+        def to_gallery(entries):
+            return [
+                {
+                    "label": entry["label"],
+                    "caption": entry["caption"],
+                    "boxes": entry.get("boxes"),
+                    "url": "/" + str(Path(frame_path_for_label(str(video_path), entry["label"])).relative_to(STATIC_DIR)).replace("\\", "/"),
+                }
+                for entry in entries
+            ]
+
+        self.respond_json({
+            "query": query,
+            "positive": to_gallery(explained["positive"]),
+            "negative": to_gallery(explained["negative"]),
+        })
 
     def handle_upload_video(self):
         raw_filename = unquote(self.headers.get("X-Filename", "video"))
@@ -459,6 +591,44 @@ class Handler(SimpleHTTPRequestHandler):
         pins = delete_pin(str(video_path), video_name, pin_id)
         self.respond_json({"pins": pins})
 
+    def handle_get_annotations(self, parsed):
+        params = parse_qs(parsed.query)
+        label = params.get("label", [""])[0]
+        video_name, video_path = find_video_by_name(params.get("video_name", [""])[0])
+
+        if not label:
+            annotations = load_annotations(str(video_path), video_name) if video_path else {}
+            self.respond_json({"annotations": annotations})
+            return
+
+        if not video_path:
+            self.respond_json({"label": label, "boxes": []})
+            return
+
+        boxes = get_boxes(str(video_path), video_name, label)
+        self.respond_json({"label": label, "boxes": boxes})
+
+    def handle_save_annotations(self):
+        length = int(self.headers.get("Content-Length", 0))
+        body = self.rfile.read(length) if length else b""
+        try:
+            payload = json.loads(body) if body else {}
+        except json.JSONDecodeError:
+            payload = {}
+
+        label = str(payload.get("label") or "")
+        video_name, video_path = find_video_by_name(payload.get("video_name", ""))
+        if not video_path:
+            self.respond_json({"error": "No video loaded for this name."}, status=404)
+            return
+        if not label:
+            self.respond_json({"error": "Missing frame label."}, status=400)
+            return
+
+        boxes = payload.get("boxes") or []
+        boxes = save_boxes(str(video_path), video_name, label, boxes)
+        self.respond_json({"label": label, "boxes": boxes})
+
     def save_body_to_file(self, target: Path, length: int):
         with open(target, "wb") as f:
             remaining = length
@@ -479,7 +649,7 @@ class Handler(SimpleHTTPRequestHandler):
 
     def log_message(self, format, *args):
         # keep the console readable during the POC
-        if urlparse(self.path).path in ("/api/search", "/api/videos", "/api/extract-frames", "/api/pins", "/api/feedback", "/api/explain"):
+        if urlparse(self.path).path in ("/api/search", "/api/videos", "/api/extract-frames", "/api/pins", "/api/feedback", "/api/explain", "/api/annotations"):
             super().log_message(format, *args)
 
     def handle_one_request(self):

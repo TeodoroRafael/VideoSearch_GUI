@@ -4,6 +4,7 @@ import re
 from typing import Any, Dict, List, Optional
 
 import numpy as np
+from PIL import Image
 # torch must be imported before faiss: on macOS, loading faiss's bundled
 # OpenMP runtime first corrupts torch's own thread pool init and segfaults
 # on the first model forward pass (see write_faiss_index.py). That import
@@ -16,12 +17,13 @@ import torch.nn.functional as F
 import faiss
 faiss.omp_set_num_threads(1)
 
+from models.annotation import get_boxes
 from models.configs import load_vlm_wrapper
 from models.frame_extractor import frames_dir_for_video, get_video_fps
 from models.relevance_feedback import (
     CaptionVLMRelevanceFeedback,
     ImageEmbeddingRelevanceFeedback,
-    RocchioUpdate,
+    crop_annotation_boxes,
     whole_image_box,
 )
 from models.write_faiss_index import faiss_index_path
@@ -143,27 +145,44 @@ def search_frames(
     return _search_index(video_path, video_name, query_vector, k)
 
 
-def feedback_search_frames(
+def compute_feedback_query_vector(
     video_path: str,
     video_name: str,
     query: str,
     positive_labels: List[str],
     negative_labels: List[str],
-    k: int = 10,
     model_family: str = "clip",
     model_id: Optional[str] = None,
     device: Optional[str] = None,
     alpha: float = 0.8,
-    beta: float = 0.3,
+    beta_specific: float = 0.4,
+    beta_generalist: float = 0.15,
     gamma: float = 0.3,
-) -> List[Dict[str, Any]]:
+) -> np.ndarray:
     """
-    Re-run the search after relevance feedback on a previous result set:
-    fold the average image embedding of `negative_labels` (frames the user
-    selected as not what they wanted) away from the query, and of
-    `positive_labels` (the rest of that result set, left unselected) toward
-    it, via Rocchio's algorithm — then re-rank the whole FAISS index
-    against that updated query. Same return shape as search_frames.
+    Computes the updated query embedding for one relevance-feedback round:
+        updated = alpha*query + beta_specific*positive_specific
+                  + beta_generalist*positive_generalist - gamma*negative
+
+    A label with bounding boxes saved via the GUI's annotate tool
+    (POST /api/annotations, models/annotation.py) is represented ONLY by
+    those boxes -- its whole frame is dropped entirely, replaced by one
+    crop per box (crop_annotation_boxes), each its own sample (multiple
+    boxes on one frame contribute multiple samples, not one pooled one).
+    On the positive side this specific (box-cropped) signal is kept as its
+    own average, pulled with beta_specific -- a stronger weight than
+    beta_generalist, the whole-frame positive average, since a box marks
+    exactly what the user wants rather than "somewhere in this frame".
+    The negative side stays a single pooled average (whole frames +
+    box crops together, weighted by gamma) -- unlike positive, it isn't
+    split by specificity.
+
+    Returns a (1, dim) float32, L2-normalized vector, ready for
+    _search_index / search_with_vector -- split out from
+    feedback_search_frames so the GUI's k-slider can resize a feedback
+    round's result set (search_with_vector) by resending this same vector,
+    without recomputing it from labels/boxes, which clear_annotations may
+    have already deleted by then (see server.py's handle_feedback).
     """
     if device is None:
         device = get_device()
@@ -175,24 +194,75 @@ def feedback_search_frames(
         query_embeds = wrapper.get_text_embeddings(text_inputs)
     query_embeds = F.normalize(query_embeds, p=2, dim=-1)
 
-    feedback = ImageEmbeddingRelevanceFeedback(vlm_wrapper_retrieval=wrapper)
-    feedback_embeds = feedback(
-        query=query,
-        positive_image_paths=[frame_path_for_label(video_path, label) for label in positive_labels],
-        negative_image_paths=[frame_path_for_label(video_path, label) for label in negative_labels],
-    )
+    def split_paths_and_crops(labels):
+        whole_frame_paths = []
+        crops = []
+        for label in labels:
+            boxes = get_boxes(video_path, video_name, label)
+            if boxes:
+                frame_image = Image.open(frame_path_for_label(video_path, label)).convert("RGB")
+                crops.extend(crop_annotation_boxes(frame_image, boxes))
+            else:
+                whole_frame_paths.append(frame_path_for_label(video_path, label))
+        return whole_frame_paths, crops
 
-    rocchio_update = RocchioUpdate(alpha=alpha, beta=beta, gamma=gamma)
-    updated_query_embeds = rocchio_update(
-        query_embeddings=query_embeds,
-        positive_embeddings=feedback_embeds["positive"],
-        negative_embeddings=feedback_embeds["negative"],
-    )
+    positive_paths, positive_crops = split_paths_and_crops(positive_labels)
+    negative_paths, negative_crops = split_paths_and_crops(negative_labels)
+
+    feedback = ImageEmbeddingRelevanceFeedback(vlm_wrapper_retrieval=wrapper)
+    positive_generalist_embeds = feedback.embed_average(image_paths=positive_paths)
+    positive_specific_embeds = feedback.embed_average(images=positive_crops)
+    negative_embeds = feedback.embed_average(image_paths=negative_paths, images=negative_crops)
+
+    updated_query_embeds = alpha * query_embeds
+    if positive_specific_embeds is not None:
+        updated_query_embeds = updated_query_embeds + beta_specific * positive_specific_embeds
+    if positive_generalist_embeds is not None:
+        updated_query_embeds = updated_query_embeds + beta_generalist * positive_generalist_embeds
+    if negative_embeds is not None:
+        updated_query_embeds = updated_query_embeds - gamma * negative_embeds
+    updated_query_embeds = F.normalize(updated_query_embeds, p=2, dim=-1)
 
     query_vector = updated_query_embeds.cpu().numpy().astype("float32")
     faiss.normalize_L2(query_vector)
+    return query_vector
 
+
+def feedback_search_frames(
+    video_path: str,
+    video_name: str,
+    query: str,
+    positive_labels: List[str],
+    negative_labels: List[str],
+    k: int = 10,
+    **kwargs: Any,
+) -> List[Dict[str, Any]]:
+    """
+    Re-run the search after relevance feedback on a previous result set --
+    see compute_feedback_query_vector for how the updated query is derived.
+    Same return shape as search_frames.
+    """
+    query_vector = compute_feedback_query_vector(
+        video_path, video_name, query, positive_labels, negative_labels, **kwargs
+    )
     return _search_index(video_path, video_name, query_vector, k)
+
+
+def search_with_vector(
+    video_path: str,
+    video_name: str,
+    query_vector: List[float],
+    k: int = 10,
+) -> List[Dict[str, Any]]:
+    """
+    Re-searches the FAISS index with an already-computed query vector (e.g.
+    from a previous compute_feedback_query_vector call) at a new k --
+    lets the GUI's k-slider resize a feedback round's result set without
+    recomputing it from labels/boxes.
+    """
+    vector = np.array([query_vector], dtype="float32")
+    faiss.normalize_L2(vector)
+    return _search_index(video_path, video_name, vector, k)
 
 
 # Same lightweight LLaVA variant checkpoints/relevance_feedback_checkpoint.py
@@ -210,30 +280,121 @@ def _truncate_words(text: str, max_words: int) -> str:
     return " ".join(words[:max_words]) + "..."
 
 
-def explain_negative_feedback(
+def _boxes_to_annotator_json(
+    boxes: Optional[List[Dict[str, float]]], img_size: int
+) -> List[Dict[str, Any]]:
+    """
+    Converts the GUI's saved boxes ({x, y, width, height}, each a fraction
+    0-1 of the frame's own size -- models/annotation.py) into
+    CaptionVLMRelevanceFeedback's expected annotation format: pixel bounds
+    within the img_size x img_size square it resizes every frame to before
+    cropping. Fractions scale directly into that space since they're
+    resolution-independent. No boxes -> one box covering the whole
+    (resized) frame, so an unannotated frame still gets captioned as a
+    whole -- same behavior as before boxes existed.
+    """
+    if not boxes:
+        return whole_image_box(img_size, "Relevant")
+    return [
+        {
+            "xmin": round(box["x"] * img_size),
+            "ymin": round(box["y"] * img_size),
+            "xmax": round((box["x"] + box["width"]) * img_size),
+            "ymax": round((box["y"] + box["height"]) * img_size),
+            "label": "Relevant",
+        }
+        for box in boxes
+    ]
+
+
+def _explain_labels(
     video_path: str,
     query: str,
+    labels: List[str],
+    boxes_by_label: Dict[str, List[Dict[str, float]]],
+    feedback: CaptionVLMRelevanceFeedback,
+) -> List[Dict[str, Any]]:
+    if not labels:
+        return []
+
+    paths = [frame_path_for_label(video_path, label) for label in labels]
+    annotator_json_boxes_list = [
+        _boxes_to_annotator_json(boxes_by_label.get(label), feedback.img_size) for label in labels
+    ]
+
+    # Every box (or whole-frame fallback) is tagged "Relevant" regardless of
+    # which group (positive/negative) this call is for -- the group split
+    # happens by calling this once per side, not by that label -- so the
+    # whole flattened output always lands in relevant_captions.
+    result = feedback(
+        query=query,
+        relevant_image_paths=paths,
+        annotator_json_boxes_list=annotator_json_boxes_list,
+        prompt=EXPLAIN_CAPTION_PROMPT,
+        top_k_feedback=len(paths),
+    )
+    captions = result["relevant_captions"] or []
+
+    # feedback() emits one caption per annotation, flattened in the same
+    # per-image-then-per-box order as annotator_json_boxes_list -- regroup
+    # them back per frame, joining a frame's own box captions into one
+    # string so the gallery still shows one card per frame.
+    entries = []
+    caption_idx = 0
+    for label, boxes in zip(labels, annotator_json_boxes_list):
+        frame_captions = captions[caption_idx:caption_idx + len(boxes)]
+        caption_idx += len(boxes)
+        entries.append({
+            "label": label,
+            "caption": _truncate_words("; ".join(frame_captions), EXPLAIN_CAPTION_MAX_WORDS),
+            "boxes": boxes_by_label.get(label),
+        })
+    return entries
+
+
+def explain_feedback(
+    video_path: str,
+    query: str,
+    positive_labels: List[str],
     negative_labels: List[str],
+    boxes_by_label: Optional[Dict[str, List[Dict[str, float]]]] = None,
     model_family: str = "clip",
     model_id: Optional[str] = None,
     captioning_model_family: str = "llava",
     captioning_model_id: Optional[str] = EXPLAIN_CAPTIONING_MODEL_ID,
     device: Optional[str] = None,
-) -> List[Dict[str, str]]:
+) -> Dict[str, List[Dict[str, Any]]]:
     """
-    Caption each of `negative_labels` (the frames the user selected as
-    feedback) for the "Explain" UI's image gallery -- same
-    CaptionVLMRelevanceFeedback pipeline as
+    Captions both sides of a feedback round for the "Explain" UI's image
+    gallery -- same CaptionVLMRelevanceFeedback pipeline as
     checkpoints/relevance_feedback_checkpoint.py. Purely explanatory:
-    feedback_search_frames itself updates the query from raw image
+    compute_feedback_query_vector itself updates the query from raw image
     embeddings, not these generated captions.
+
+    A label with boxes in `boxes_by_label` is captioned from ONLY its box
+    crop(s) -- what the user specifically circled -- instead of the whole
+    frame. boxes_by_label should be the {label: [boxes...]} a feedback
+    round's own /api/feedback response carries (server.py's handle_feedback),
+    since by the time Explain runs the annotations memory file those boxes
+    came from has typically already been cleared (clear_annotations).
+
+    The positive side only explains labels that HAVE boxes -- a positive
+    frame with no box was kept just by being left unselected, which isn't
+    a specific enough signal to caption meaningfully, so it's dropped from
+    the gallery entirely rather than falling back to a whole-frame caption.
+    The negative side keeps explaining every label regardless (whole frame
+    when it has no box), since a negative selection is itself a deliberate,
+    specific signal on its own.
 
     Captions are truncated to EXPLAIN_CAPTION_MAX_WORDS words: the prompt
     already asks for "fewer than 25 words", but this small, fast captioning
     model doesn't reliably honor that on its own.
     """
-    if not negative_labels:
-        return []
+    boxes_by_label = boxes_by_label or {}
+    positive_labels = [label for label in positive_labels if boxes_by_label.get(label)]
+
+    if not positive_labels and not negative_labels:
+        return {"positive": [], "negative": []}
 
     if device is None:
         device = get_device()
@@ -245,17 +406,8 @@ def explain_negative_feedback(
         vlm_wrapper_retrieval=retrieval_wrapper,
         vlm_wrapper_captioning=captioning_wrapper,
     )
-    negative_paths = [frame_path_for_label(video_path, label) for label in negative_labels]
-    result = feedback(
-        query=query,
-        relevant_image_paths=negative_paths,
-        annotator_json_boxes_list=[whole_image_box(feedback.img_size, "Irrelevant") for _ in negative_paths],
-        prompt=EXPLAIN_CAPTION_PROMPT,
-        top_k_feedback=len(negative_paths),
-    )
 
-    captions = result["irrelevant_captions"] or []
-    return [
-        {"label": label, "caption": _truncate_words(caption, EXPLAIN_CAPTION_MAX_WORDS)}
-        for label, caption in zip(negative_labels, captions)
-    ]
+    return {
+        "positive": _explain_labels(video_path, query, positive_labels, boxes_by_label, feedback),
+        "negative": _explain_labels(video_path, query, negative_labels, boxes_by_label, feedback),
+    }

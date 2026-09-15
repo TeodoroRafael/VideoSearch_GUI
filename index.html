@@ -100,6 +100,25 @@
   </div>
 </div>
 
+<div id="annotateModal" class="modal-overlay" hidden>
+  <div class="modal annotate-modal">
+    <div class="modal-header">
+      <h2 id="annotateModalTitle">Annotate frame</h2>
+      <button id="annotateModalClose" class="modal-close" title="Close">✕</button>
+    </div>
+    <div id="annotateModalBody" class="modal-body annotate-modal-body">
+      <div id="annotateCanvasWrap" class="annotate-canvas-wrap">
+        <img id="annotateImage" alt="">
+      </div>
+      <p class="hint">Click and drag on the image to draw a bounding box. Click a box's ✕ to remove it.</p>
+    </div>
+    <div class="annotate-modal-footer">
+      <button id="annotateClearBtn" class="modal-btn" title="Remove all boxes">Clear boxes</button>
+      <button id="annotateSaveBtn" class="modal-btn primary" title="Save bounding boxes">Save</button>
+    </div>
+  </div>
+</div>
+
 <!-- hidden helper elements used to capture pin thumbnails without interrupting playback -->
 <video id="captureVideo" preload="auto" muted playsinline style="display:none"></video>
 <canvas id="captureCanvas" style="display:none"></canvas>

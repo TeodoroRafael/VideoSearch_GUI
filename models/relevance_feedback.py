@@ -17,6 +17,37 @@ def whole_image_box(img_size: int, label: str) -> List[Dict[str, Any]]:
     return [{"xmin": 0, "ymin": 0, "xmax": img_size, "ymax": img_size, "label": label}]
 
 
+def crop_annotation_boxes(
+    image: Image.Image, boxes: List[Dict[str, float]], img_size: int = 224
+) -> List[Image.Image]:
+    """
+    Crops each box out of `image` and resizes it to (img_size, img_size) --
+    boxes vary wildly in size and aspect ratio (a thin sliver vs. most of
+    the frame), and normalizing them all to one square size before they
+    reach the retrieval model keeps them comparable instead of skewing
+    embeddings toward whichever crop happens to be closest to square.
+
+    `boxes` is the GUI bounding-box annotator's format (models/annotation.py):
+    {x, y, width, height}, each a fraction (0-1) of the frame's own
+    width/height -- resolution-independent, so this works regardless of
+    the frame's actual pixel size.
+    """
+    width, height = image.size
+    crops = []
+    for box in boxes:
+        left = box["x"] * width
+        top = box["y"] * height
+        right = left + box["width"] * width
+        bottom = top + box["height"] * height
+        left, top = max(0.0, left), max(0.0, top)
+        right, bottom = min(float(width), right), min(float(height), bottom)
+        if right - left < 1 or bottom - top < 1:
+            continue  # degenerate box (clipped to nothing) -- skip it
+        crop = image.crop((left, top, right, bottom)).resize((img_size, img_size), Image.BICUBIC)
+        crops.append(crop)
+    return crops
+
+
 class RocchioUpdate:
     def __init__(self, alpha: float = 0.8, beta: float = 0.1, gamma: float = 0.1):
         self.alpha = alpha
@@ -318,16 +349,42 @@ class ImageEmbeddingRelevanceFeedback(RelevanceFeedback):
         query: str,
         positive_image_paths: Optional[List[str]] = None,
         negative_image_paths: Optional[List[str]] = None,
+        positive_images: Optional[List[Image.Image]] = None,
+        negative_images: Optional[List[Image.Image]] = None,
     ) -> Dict[str, Optional[torch.Tensor]]:
+        """
+        positive_images/negative_images carry already-loaded images (e.g.
+        bounding-box crops -- see crop_annotation_boxes) straight into the
+        matching average alongside whatever *_image_paths opens from disk.
+        Each is its own sample in that average -- multiple crops from the
+        same frame each count once, not pooled into one.
+        """
         return {
-            "positive": self._average_embedding(positive_image_paths),
-            "negative": self._average_embedding(negative_image_paths),
+            "positive": self.embed_average(positive_image_paths, positive_images),
+            "negative": self.embed_average(negative_image_paths, negative_images),
         }
 
-    def _average_embedding(self, image_paths: Optional[List[str]]) -> Optional[torch.Tensor]:
+    def embed_average(
+        self,
+        image_paths: Optional[List[str]] = None,
+        images: Optional[List[Image.Image]] = None,
+    ) -> Optional[torch.Tensor]:
+        """Embeds every image (opened from image_paths plus any already-loaded
+        images) and returns their mean -- None if there's nothing to average.
+        Exposed publicly (not just via __call__) so a caller that needs more
+        than one positive/negative average -- e.g. a specific (bounding-box)
+        one and a generalist (whole-frame) one weighted differently -- can
+        request each separately instead of getting them pooled into one."""
+        return self._average_embedding(self._open_images(image_paths) + (images or []))
+
+    def _open_images(self, image_paths: Optional[List[str]]) -> List[Image.Image]:
         if not image_paths:
+            return []
+        return [Image.open(path).convert("RGB") for path in image_paths]
+
+    def _average_embedding(self, images: List[Image.Image]) -> Optional[torch.Tensor]:
+        if not images:
             return None
-        images = [Image.open(path).convert("RGB") for path in image_paths]
         inputs = self.vlm_wrapper_retrieval.process_inputs(images=images)
         with torch.no_grad():
             embeddings = self.vlm_wrapper_retrieval.get_image_embeddings(inputs)

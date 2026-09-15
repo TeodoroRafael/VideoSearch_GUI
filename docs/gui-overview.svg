@@ -11,7 +11,7 @@
   <!-- topbar -->
   <rect x="0" y="0" width="1200" height="50" fill="#1b1e27" />
   <line x1="0" y1="50" x2="1200" y2="50" stroke="#2c303a" stroke-width="1" />
-  <text x="20" y="31" fill="#e7e9ee" font-size="17" font-weight="700">VideoSearch <tspan fill="#4f8cff">GUI</tspan></text>
+  <text x="20" y="31" fill="#e7e9ee" font-size="17" font-weight="700">Video<tspan fill="#4f8cff">Search</tspan></text>
   <rect x="960" y="12" width="100" height="26" rx="8" fill="#4f8cff" />
   <text x="1010" y="29" fill="#ffffff" font-size="12" text-anchor="middle">Load video</text>
   <rect x="1070" y="12" width="110" height="26" rx="8" fill="#4f8cff" />
@@ -71,9 +71,14 @@
 
   <!-- result cards -->
   <g>
-    <rect x="20" y="576" width="170" height="130" rx="8" fill="#22262f" stroke="#2c303a" />
+    <rect x="20" y="576" width="170" height="130" rx="8" fill="#22262f" stroke="#3ecf5e" stroke-width="2" />
     <rect x="20" y="576" width="170" height="96" rx="8" fill="#0c0e12" />
     <circle cx="105" cy="624" r="22" fill="#2a3140" />
+    <!-- a saved bounding box, drawn over the thumbnail -->
+    <rect x="55" y="600" width="80" height="44" fill="#3ecf5e" fill-opacity="0.15" stroke="#3ecf5e" stroke-width="2" />
+    <!-- annotate (crayon) button, top-right of the thumbnail -->
+    <rect x="166" y="580" width="20" height="20" rx="5" fill="#000000" fill-opacity="0.55" stroke="#ffffff" stroke-opacity="0.25" />
+    <text x="176" y="594" font-size="11" text-anchor="middle">🖍️</text>
     <text x="30" y="694" fill="#e7e9ee" font-size="11">Marker 1</text>
     <text x="30" y="710" fill="#9aa0ac" font-size="10" font-family="Menlo, monospace">00:12</text>
   </g>
@@ -122,5 +127,6 @@
     <circle cx="1070" cy="12" r="13" fill="#ff9f43" /><text x="1070" y="17">12</text>
     <circle cx="945" cy="532" r="13" fill="#ff9f43" /><text x="945" y="537">13</text>
     <circle cx="870" cy="750" r="13" fill="#ff9f43" /><text x="870" y="755">14</text>
+    <circle cx="203" cy="577" r="13" fill="#ff9f43" /><text x="203" y="582">15</text>
   </g>
 </svg>
