@@ -15,7 +15,17 @@
   const videoInput    = document.getElementById('videoFileInput');
   const videoWrapper    = document.getElementById('videoWrapper');
   const emptyState     = document.getElementById('emptyState');
-  const createFaissBtn  = document.getElementById('createFaissBtn');
+  const processingOverlay   = document.getElementById('processingOverlay');
+  const processingCard       = processingOverlay.querySelector('.processing-card');
+  const processingSpinner     = document.getElementById('processingSpinner');
+  const processingTitle        = document.getElementById('processingTitle');
+  const processingStage         = document.getElementById('processingStage');
+  const processingBarTrack       = document.getElementById('processingBarTrack');
+  const processingBar             = document.getElementById('processingBar');
+  const processingDetail           = document.getElementById('processingDetail');
+  const processingActions           = document.getElementById('processingActions');
+  const processingCloseBtn           = document.getElementById('processingCloseBtn');
+  const processingRetryBtn            = document.getElementById('processingRetryBtn');
 
   const playBtn        = document.getElementById('playBtn');
   const stopBtn         = document.getElementById('stopBtn');
@@ -29,6 +39,7 @@
   const timelineHover         = document.getElementById('timelineHover');
   const hoverTimeTooltip       = document.getElementById('hoverTimeTooltip');
   const pinsLayer                = document.getElementById('pinsLayer');
+  const shotHighlight            = document.getElementById('shotHighlight');
 
   const searchForm       = document.getElementById('searchForm');
   const searchInput        = document.getElementById('searchInput');
@@ -52,6 +63,10 @@
   const annotateImage             = document.getElementById('annotateImage');
   const annotateClearBtn           = document.getElementById('annotateClearBtn');
   const annotateSaveBtn             = document.getElementById('annotateSaveBtn');
+  const annotateHint                 = document.getElementById('annotateHint');
+  const annotateModeBtns              = Array.from(document.querySelectorAll('.annotate-mode-btn'));
+  const segmentCanvas                  = document.getElementById('segmentCanvas');
+  const segmentStatus                   = document.getElementById('segmentStatus');
 
   const DEFAULT_K = 5;
 
@@ -68,7 +83,7 @@
   let currentVideoName = null; // database/<currentVideoName>/ for the loaded video
   let lastSearchQuery = null;  // last non-empty query actually sent to the backend
   let lastSearchK = null;      // k used for that last search
-  let lastFeedback = null;     // { positiveLabels, negativeLabels, queryVector, boxesByLabel }
+  let lastFeedback = null;     // { positiveLabels, negativeLabels, queryVector, annotationsByLabel }
                                 // from the last applied feedback round, or null if none is
                                 // active for this query
   let explainCache = null;     // { positive, negative } captioned once per feedback round by
@@ -76,8 +91,12 @@
                                 // doesn't re-run until the next Feedback round
   let searchLocked = false;    // true once a search has been submitted — the search box then
                                 // shows that query read-only until "New search" resets it
-  let annotateState = null;    // { card, label, url, boxes, nextId } for the frame currently open
-                                // in the annotate modal, or null while it's closed
+  let shotData = { fps: null, shots: [] }; // { fps, shots: [{ start_frame, end_frame }] } from
+                                            // /api/shots for the loaded video
+  let activeShot = null;       // the shot currently highlighted on the timeline, or null
+  let annotateState = null;    // { card, label, url, mode, boxes, nextId, segmentIds, segMap,
+                                // hoverId } for the frame currently open in the annotate modal,
+                                // or null while it's closed
 
   const clamp = (v, min, max) => Math.min(max, Math.max(min, v));
 
@@ -93,36 +112,74 @@
     stopBtn.disabled = !enabled;
     addPinBtn.disabled = !enabled;
     fullscreenBtn.disabled = !enabled;
-    createFaissBtn.disabled = !enabled;
     searchInput.disabled = !enabled;
     searchBtn.disabled = !enabled;
     kSlider.disabled = !enabled;
   }
 
   // ---------------------------------------------------------------------
-  // Load local video
+  // Load video — the only entry point ("Load video"). A video goes through:
+  //   1. GET /api/videos?filename= — already in database/? then it isn't
+  //      uploaded again, only its stored info is loaded;
+  //   2. otherwise POST /api/videos uploads it (with upload progress);
+  //   3. POST /api/process makes it searchable if it isn't yet (shot
+  //      keyframes + FAISS index, server.py -> models/video_pipeline.py),
+  //      polled via GET /api/process.
+  // The processing overlay blocks the whole interface until it's ready.
+  // Segment masks aren't computed here — only on demand, per frame, when
+  // the annotate modal opens.
   // ---------------------------------------------------------------------
 
-  videoInput.addEventListener('change', async (e) => {
-    const file = e.target.files[0];
-    if (!file) return;
+  const PROCESS_POLL_MS = 1000;
+  const PROCESS_STAGE_LABELS = {
+    frames: 'Extracting shot keyframes',
+    index: 'Building the search index (CLIP)',
+  };
 
-    const originalText = emptyState.innerHTML;
-    emptyState.textContent = 'Copying video to database...';
-    emptyState.hidden = false;
+  let pendingVideoFile = null; // the file being loaded — kept for "Retry"
+
+  videoInput.addEventListener('change', (e) => {
+    const file = e.target.files[0];
+    e.target.value = ''; // so picking the same file again still fires 'change'
+    if (file) openVideo(file);
+  });
+
+  processingRetryBtn.addEventListener('click', () => {
+    if (pendingVideoFile) openVideo(pendingVideoFile);
+  });
+
+  processingCloseBtn.addEventListener('click', () => {
+    pendingVideoFile = null;
+    hideProcessingOverlay();
+  });
+
+  async function openVideo(file) {
+    pendingVideoFile = file;
+    showProcessingOverlay('Loading video…', 'Checking the database…');
 
     let reference;
     try {
-      reference = await uploadVideo(file);
+      const check = await fetchJson(`/api/videos?filename=${encodeURIComponent(file.name)}`);
+      reference = check.exists ? check : await uploadVideo(file);
+
+      const status = await processVideo(reference.name, reference.status);
+      if (status.state !== 'ready') {
+        showProcessingError(status.message || 'Processing did not finish.');
+        return;
+      }
     } catch (err) {
-      emptyState.innerHTML = originalText;
-      alert('Could not reach the Python backend (is server.py running on http://localhost:8000 ?)');
+      showProcessingError(err.message || 'Could not reach the Python backend (is server.py running on http://localhost:8000 ?)');
       return;
     }
 
-    // BACKEND: reference.path points at database/<video name>/<file>,
-    // created (or reused, if it already existed) by POST /api/videos in
-    // server.py — this is the on-disk copy future processing should use.
+    pendingVideoFile = null;
+    hideProcessingOverlay();
+    await loadVideoIntoUI(reference);
+  }
+
+  async function loadVideoIntoUI(reference) {
+    // reference.path points at database/<video name>/<file>, the stored
+    // copy everything else (frames, index, pins, annotations) hangs off.
     video.src = reference.path;
     captureVideo.src = reference.path;
     currentVideoName = reference.name;
@@ -131,20 +188,135 @@
     setControlsEnabled(true);
 
     resetSearchResults();
+    loadShotBoundaries();
     await loadPinsMemory();
 
     committedTime = 0;
     playBtn.textContent = '▶';
-  });
+  }
 
-  async function uploadVideo(file) {
-    const res = await fetch('/api/videos', {
-      method: 'POST',
-      headers: { 'X-Filename': encodeURIComponent(file.name) },
-      body: file,
+  async function fetchJson(url, options) {
+    let res;
+    try {
+      res = await fetch(url, options);
+    } catch (err) {
+      throw new Error('Could not reach the Python backend (is server.py running on http://localhost:8000 ?)');
+    }
+    const data = await res.json().catch(() => ({}));
+    if (!res.ok || data.error) throw new Error(data.error || `Request failed (${res.status}).`);
+    return data;
+  }
+
+  // XMLHttpRequest rather than fetch(): fetch can't report upload progress,
+  // and these files are ~1 GB.
+  function uploadVideo(file) {
+    return new Promise((resolve, reject) => {
+      const xhr = new XMLHttpRequest();
+      xhr.open('POST', '/api/videos');
+      xhr.setRequestHeader('X-Filename', encodeURIComponent(file.name));
+      xhr.responseType = 'json';
+      xhr.upload.onprogress = (e) => {
+        if (!e.lengthComputable) return;
+        setProcessingProgress('Uploading video to the database', e.loaded, e.total, formatBytes);
+      };
+      xhr.onload = () => {
+        const data = xhr.response || {};
+        if (xhr.status >= 200 && xhr.status < 300 && !data.error) resolve(data); // { name, path, reused, status }
+        else reject(new Error(data.error || `Upload failed (${xhr.status}).`));
+      };
+      xhr.onerror = () => reject(new Error('Upload failed — could not reach the Python backend.'));
+      setProcessingProgress('Uploading video to the database', 0, file.size, formatBytes);
+      xhr.send(file);
     });
-    if (!res.ok) throw new Error(`Upload failed: ${res.status}`);
-    return res.json(); // { name, path, reused }
+  }
+
+  // Starts processing if needed and polls until it's ready or fails.
+  async function processVideo(videoName, knownStatus) {
+    if (knownStatus && knownStatus.state === 'ready') return knownStatus;
+
+    processingTitle.textContent = 'Processing video…';
+    let status = await fetchJson('/api/process', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ video_name: videoName }),
+    });
+    while (status.state === 'processing') {
+      setProcessingProgress(PROCESS_STAGE_LABELS[status.stage] || 'Processing', status.done, status.total);
+      await new Promise((resolve) => setTimeout(resolve, PROCESS_POLL_MS));
+      status = await fetchJson(`/api/process?video_name=${encodeURIComponent(videoName)}`);
+    }
+    return status;
+  }
+
+  function showProcessingOverlay(title, stage) {
+    processingCard.classList.remove('error');
+    processingSpinner.hidden = false;
+    processingActions.hidden = true;
+    processingTitle.textContent = title;
+    processingStage.textContent = stage || '';
+    processingDetail.textContent = '';
+    processingBarTrack.classList.add('indeterminate');
+    processingBar.style.width = '';
+    lockInterface(true);
+  }
+
+  // Modal lock: everything except the overlay becomes `inert` (no clicks,
+  // no Tab focus, no screen-reader access), keyboard shortcuts are
+  // swallowed, and a video that was already playing is paused.
+  function lockInterface(locked) {
+    for (const el of document.body.children) {
+      if (el !== processingOverlay && el.tagName !== 'SCRIPT') el.inert = locked;
+    }
+    videoInput.disabled = locked;
+    processingOverlay.hidden = !locked;
+    if (locked) {
+      if (!video.paused) video.pause();
+      if (document.activeElement) document.activeElement.blur();
+    }
+  }
+
+  // Capture phase so it runs before (and stops) every other shortcut handler.
+  document.addEventListener('keydown', (e) => {
+    if (processingOverlay.hidden) return;
+    const inOverlay = processingOverlay.contains(e.target);
+    if (inOverlay && (e.key === 'Enter' || e.key === ' ' || e.key === 'Tab')) return; // Close / Retry buttons
+    e.preventDefault();
+    e.stopImmediatePropagation();
+  }, true);
+
+  function setProcessingProgress(stage, done, total, format = String) {
+    processingStage.textContent = stage;
+    if (total > 0) {
+      processingBarTrack.classList.remove('indeterminate');
+      const ratio = Math.min(1, done / total);
+      processingBar.style.width = `${ratio * 100}%`;
+      processingDetail.textContent = `${format(done)} / ${format(total)} · ${Math.floor(ratio * 100)}%`;
+    } else {
+      processingBarTrack.classList.add('indeterminate');
+      processingBar.style.width = '';
+      processingDetail.textContent = '';
+    }
+  }
+
+  function showProcessingError(message) {
+    processingCard.classList.add('error');
+    processingSpinner.hidden = true;
+    processingTitle.textContent = 'Could not load this video';
+    processingStage.textContent = message;
+    processingDetail.textContent = '';
+    processingActions.hidden = false;
+    lockInterface(true);
+    processingRetryBtn.focus();
+  }
+
+  function hideProcessingOverlay() {
+    lockInterface(false);
+  }
+
+  function formatBytes(bytes) {
+    if (bytes >= 1e9) return `${(bytes / 1e9).toFixed(2)} GB`;
+    if (bytes >= 1e6) return `${(bytes / 1e6).toFixed(0)} MB`;
+    return `${Math.round(bytes / 1e3)} KB`;
   }
 
   video.addEventListener('error', () => {
@@ -159,6 +331,7 @@
     // Pins may have finished loading (from the memory file) before duration
     // was known, in which case renderPins() was a no-op until now.
     renderPins();
+    renderShotHighlight();
   });
 
   video.addEventListener('timeupdate', () => {
@@ -194,50 +367,6 @@
     committedTime = 0;
     updateProgressUI();
   });
-
-  // ---------------------------------------------------------------------
-  // Create FAISS — enabled once a video is loaded
-  // ---------------------------------------------------------------------
-
-  createFaissBtn.addEventListener('click', () => {
-    createFaissIndex();
-  });
-
-  async function createFaissIndex() {
-    if (!currentVideoName) return;
-
-    // Block further clicks and video changes until the backend responds —
-    // extraction runs synchronously server-side and can take a while.
-    createFaissBtn.disabled = true;
-    videoInput.disabled = true;
-    const processing = showProcessingToast('Building FAISS index');
-
-    try {
-      const res = await fetch('/api/extract-frames', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ video_name: currentVideoName }),
-      });
-      const data = await res.json();
-
-      if (!res.ok) {
-        processing.finish(data.error || 'Error: no shot_boudaries_file found.', 3000);
-        return;
-      }
-
-      if (data.skipped) {
-        processing.finish(data.message || 'Dataset already available for this video.', 3000);
-        return;
-      }
-
-      processing.finish('FAISS index created.');
-    } catch (err) {
-      processing.finish('Could not reach the Python backend.', 3000);
-    } finally {
-      createFaissBtn.disabled = false;
-      videoInput.disabled = false;
-    }
-  }
 
   function showToast(message, duration = 2000) {
     const toast = document.createElement('div');
@@ -411,6 +540,59 @@
 
       pinsLayer.appendChild(el);
     }
+  }
+
+  // ---------------------------------------------------------------------
+  // Shot segmentation — clicking a search result highlights, on the
+  // timeline, the shot its frame belongs to. Shots come from the video's
+  // *_shot_boundaries_datamodel.json via GET /api/shots; each one spans
+  // frames dimension_idx through dimension_idx + duration.
+  // ---------------------------------------------------------------------
+
+  async function loadShotBoundaries() {
+    shotData = { fps: null, shots: [] };
+    clearShotHighlight();
+    try {
+      const res = await fetch(`/api/shots?video_name=${encodeURIComponent(currentVideoName)}`);
+      shotData = await res.json();
+    } catch (err) {
+      // server.py isn't running / not reachable — no shot highlighting
+    }
+  }
+
+  function findShotForFrame(frameIdx) {
+    if (frameIdx == null) return null;
+    return shotData.shots.find(
+      (shot) => frameIdx >= shot.start_frame && frameIdx <= shot.end_frame
+    ) || null;
+  }
+
+  function highlightShotForFrame(frameIdx, card) {
+    searchResults.querySelectorAll('.result-card.shot-active')
+      .forEach((el) => el.classList.remove('shot-active'));
+
+    activeShot = findShotForFrame(frameIdx);
+    if (activeShot) card.classList.add('shot-active');
+    renderShotHighlight();
+  }
+
+  function clearShotHighlight() {
+    activeShot = null;
+    renderShotHighlight();
+  }
+
+  function renderShotHighlight() {
+    if (!activeShot || !shotData.fps || !video.duration) {
+      shotHighlight.hidden = true;
+      return;
+    }
+    // end_frame is inclusive, so the shot lasts until that frame ends.
+    const start = activeShot.start_frame / shotData.fps;
+    const end = Math.min((activeShot.end_frame + 1) / shotData.fps, video.duration);
+    shotHighlight.style.left = `${(start / video.duration) * 100}%`;
+    shotHighlight.style.width = `${((end - start) / video.duration) * 100}%`;
+    shotHighlight.title = `Shot ${formatTime(start)} – ${formatTime(end)} (frames ${activeShot.start_frame}–${activeShot.end_frame})`;
+    shotHighlight.hidden = false;
   }
 
   // ---------------------------------------------------------------------
@@ -615,6 +797,7 @@
 
   function renderSearchMessage(message) {
     searchResults.innerHTML = '';
+    clearShotHighlight();
     const p = document.createElement('p');
     p.className = 'results-placeholder';
     p.textContent = message;
@@ -627,6 +810,7 @@
   // cosine-similarity search over the video's shot-boundary frames).
   function renderFrameResults(results, query) {
     searchResults.innerHTML = '';
+    clearShotHighlight();
 
     if (!results.length) {
       renderSearchMessage(`No results for "${query}".`);
@@ -645,6 +829,7 @@
           toggleFrameSelection(card);
           return;
         }
+        highlightShotForFrame(result.frame_idx, card);
         if (result.time == null) return;
         committedTime = result.time;
         video.currentTime = result.time;
@@ -656,11 +841,12 @@
     markAnnotatedCards();
   }
 
-  // Marks every current result card that already has saved bounding boxes
-  // (from a prior annotate round, possibly a past session) with
-  // 'has-boxes', so Feedback can enable itself purely off that -- without
-  // this, a video re-opened after boxes were saved earlier would show
-  // Feedback disabled until the user reselected frames.
+  // Marks every current result card that already has a saved annotation
+  // (SAM segments or bounding boxes, from a prior annotate round, possibly
+  // a past session) with 'has-annotation', so Feedback can enable itself
+  // purely off that -- without this, a video re-opened after annotations
+  // were saved earlier would show Feedback disabled until the user
+  // reselected frames.
   async function markAnnotatedCards() {
     if (!currentVideoName) return;
 
@@ -674,14 +860,20 @@
 
     const annotations = data.annotations || {};
     for (const card of searchResults.querySelectorAll('.result-card')) {
-      const boxes = annotations[card.dataset.frameLabel] || [];
-      card.classList.toggle('has-boxes', boxes.length > 0);
-      if (boxes.length > 0) {
+      const annotation = annotations[card.dataset.frameLabel] || null;
+      card.classList.toggle('has-annotation', annotationIsEmpty(annotation) === false);
+      if (!annotationIsEmpty(annotation)) {
         const img = card.querySelector('img');
-        if (img) await updateCardThumbnail(card, img.dataset.originalSrc || img.src, boxes);
+        if (img) await updateCardThumbnail(card, img.dataset.originalSrc || img.src, annotation);
       }
     }
     updateFeedbackAvailability();
+  }
+
+  function annotationIsEmpty(annotation) {
+    if (!annotation) return true;
+    if (annotation.mode === 'segments') return !(annotation.segment_ids || []).length;
+    return !(annotation.boxes || []).length;
   }
 
   function buildResultCard({ thumb, label, caption }) {
@@ -701,7 +893,7 @@
     annotateBtn.type = 'button';
     annotateBtn.className = 'annotate-btn';
     annotateBtn.textContent = '🖍️';
-    annotateBtn.title = 'Annotate frame (bounding box feedback)';
+    annotateBtn.title = 'Annotate frame (segments or bounding boxes)';
     annotateBtn.addEventListener('click', (e) => {
       e.stopPropagation();
       openAnnotateTool(card);
@@ -730,13 +922,38 @@
   }
 
   // ---------------------------------------------------------------------
-  // Annotate modal — draws bounding boxes on one retrieved frame, shown at
-  // a larger scale. Boxes are stored as fractions of the frame's own
-  // width/height (0-1) so they stay valid regardless of display size.
+  // Annotate modal — marks what is relevant in one retrieved frame, shown
+  // at a larger scale, with ONE of two methods at a time (the toggle at
+  // the top; saving one replaces whatever the other had saved):
+  //   - "segments" (default): the frame is segmented once by SAM
+  //     (GET /api/segments -> models/segmentation.py) into instances;
+  //     each is outlined, highlights on hover, and turns green when
+  //     clicked (click again to deselect). Saved as the clicked segment
+  //     ids. On Feedback, every unselected pixel is erased and only the
+  //     selected segments feed the query update.
+  //   - "boxes": drag to draw bounding boxes, stored as fractions of the
+  //     frame's own width/height (0-1) so they stay valid regardless of
+  //     display size.
   // GET/POST /api/annotations (server.py -> models/annotation.py) persist
   // them to database/<video name>/<video name>_annotations.json, keyed by
   // frame label.
   // ---------------------------------------------------------------------
+
+  const DEFAULT_ANNOTATE_MODE = 'segments';
+  const ANNOTATE_HINTS = {
+    segments: 'Hover to preview a segment, click to select it (green), click again to deselect. On Feedback, only the selected segments are kept — every other pixel is erased.',
+    boxes: "Click and drag on the image to draw a bounding box. Click a box's ✕ to remove it.",
+  };
+  const SEGMENT_SELECTED_FILL = [62, 207, 94, 105];     // same green as the bounding boxes
+  const SEGMENT_SELECTED_EDGE = [62, 207, 94, 255];
+  const SEGMENT_HOVER_FILL = [255, 255, 255, 110];
+  const SEGMENT_HOVER_EDGE = [255, 255, 255, 255];
+  const SEGMENT_EDGE = [255, 255, 255, 120];
+
+  // `${video}|${label}` -> decoded SAM label map ({ width, height, ids,
+  // edges, count }) or the in-flight Promise for it. A frame's map never
+  // changes once computed, so it's fetched at most once per page load.
+  const segmentMapCache = new Map();
 
   function openAnnotateTool(card) {
     if (!currentVideoName) return;
@@ -745,14 +962,26 @@
     if (!label || !img) return;
 
     // Always annotate on top of the clean frame — if a previous round of
-    // boxes is already baked into the thumbnail, img.src would be that
-    // rendered version, not the original.
+    // annotations is already baked into the thumbnail, img.src would be
+    // that rendered version, not the original.
     const cleanUrl = img.dataset.originalSrc || img.src;
 
-    annotateState = { card, label, url: cleanUrl, boxes: [], nextId: 1 };
+    annotateState = {
+      card,
+      label,
+      url: cleanUrl,
+      mode: DEFAULT_ANNOTATE_MODE,
+      boxes: [],
+      nextId: 1,
+      segmentIds: new Set(),
+      segMap: null,
+      hoverId: 0,
+    };
     annotateModalTitle.textContent = card.querySelector('.result-label')?.textContent || 'Annotate frame';
     annotateImage.src = cleanUrl;
     renderAnnotateBoxes();
+    clearSegmentCanvas();
+    setAnnotateMode(DEFAULT_ANNOTATE_MODE);
     annotateModal.hidden = false;
 
     loadAnnotations(label);
@@ -768,14 +997,269 @@
       // before this resolved — don't clobber whatever is showing now.
       if (!annotateState || annotateState.label !== label) return;
 
-      const boxes = data.boxes || [];
-      annotateState.boxes = boxes;
-      annotateState.nextId = boxes.reduce((max, b) => Math.max(max, b.id), 0) + 1;
-      renderAnnotateBoxes();
+      const annotation = data.annotation;
+      if (!annotation) return;
+      if (annotation.mode === 'boxes') {
+        const boxes = annotation.boxes || [];
+        annotateState.boxes = boxes;
+        annotateState.nextId = boxes.reduce((max, b) => Math.max(max, b.id || 0), 0) + 1;
+        renderAnnotateBoxes();
+        setAnnotateMode('boxes');
+      } else if (annotation.mode === 'segments') {
+        annotateState.segmentIds = new Set(annotation.segment_ids || []);
+        renderSegmentOverlay();
+      }
     } catch (err) {
-      // server.py isn't running / not reachable — start with no boxes restored
+      // server.py isn't running / not reachable — start with nothing restored
     }
   }
+
+  // ---- method toggle ----------------------------------------------------
+
+  for (const btn of annotateModeBtns) {
+    btn.addEventListener('click', () => {
+      if (annotateState) setAnnotateMode(btn.dataset.mode);
+    });
+  }
+
+  function setAnnotateMode(mode) {
+    if (!annotateState) return;
+    annotateState.mode = mode;
+    for (const btn of annotateModeBtns) {
+      const active = btn.dataset.mode === mode;
+      btn.classList.toggle('active', active);
+      btn.setAttribute('aria-checked', String(active));
+    }
+    annotateCanvasWrap.classList.toggle('mode-segments', mode === 'segments');
+    annotateCanvasWrap.classList.toggle('mode-boxes', mode === 'boxes');
+    annotateCanvasWrap.classList.remove('over-segment');
+    annotateHint.textContent = ANNOTATE_HINTS[mode];
+
+    if (mode === 'segments') {
+      ensureSegmentsLoaded();
+    } else {
+      setSegmentStatus(null);
+    }
+  }
+
+  // ---- SAM segments -----------------------------------------------------
+
+  async function ensureSegmentsLoaded() {
+    const state = annotateState;
+    if (!state || state.segMap) {
+      if (state) setSegmentStatus(null);
+      return;
+    }
+
+    // Already decoded earlier (this frame was opened before) -- apply it
+    // synchronously so the "Segmenting…" notice doesn't flash.
+    const cached = segmentMapCache.get(`${currentVideoName}|${state.label}`);
+    if (cached && !(cached instanceof Promise)) {
+      applySegmentMap(state, cached);
+      setSegmentStatus(null);
+      return;
+    }
+
+    setSegmentStatus('Segmenting frame with SAM…<br><small>The first time for each frame can take a few seconds.</small>');
+    try {
+      const segMap = await getSegmentMap(state.label);
+      if (annotateState !== state) return; // modal closed / moved on meanwhile
+      applySegmentMap(state, segMap);
+      if (state.mode === 'segments') setSegmentStatus(null);
+    } catch (err) {
+      if (annotateState !== state) return;
+      if (state.mode === 'segments') {
+        setSegmentStatus(`${err.message || 'Segmentation failed.'}<br><small>You can still use the Bounding box method.</small>`, true);
+      }
+    }
+  }
+
+  function applySegmentMap(state, segMap) {
+    state.segMap = segMap;
+    // Drop any stored ids that don't exist in this map (e.g. it was
+    // regenerated since they were saved).
+    state.segmentIds = new Set([...state.segmentIds].filter((id) => id >= 1 && id <= segMap.count));
+    resizeSegmentCanvas(segMap);
+    renderSegmentOverlay();
+  }
+
+  function setSegmentStatus(html, isError = false) {
+    if (!html) {
+      segmentStatus.hidden = true;
+      return;
+    }
+    segmentStatus.innerHTML = html;
+    segmentStatus.classList.toggle('error', isError);
+    segmentStatus.hidden = false;
+  }
+
+  function getSegmentMap(label) {
+    const key = `${currentVideoName}|${label}`;
+    if (!segmentMapCache.has(key)) {
+      const pending = fetchSegmentMap(label)
+        .then((segMap) => {
+          segmentMapCache.set(key, segMap);
+          return segMap;
+        })
+        .catch((err) => {
+          segmentMapCache.delete(key); // let a later attempt retry
+          throw err;
+        });
+      segmentMapCache.set(key, pending);
+    }
+    return Promise.resolve(segmentMapCache.get(key));
+  }
+
+  async function fetchSegmentMap(label) {
+    let data;
+    try {
+      const res = await fetch(
+        `/api/segments?video_name=${encodeURIComponent(currentVideoName)}&label=${encodeURIComponent(label)}`
+      );
+      data = await res.json();
+      if (!res.ok || data.error) throw new Error(data.error || 'Segmentation failed.');
+    } catch (err) {
+      if (err instanceof TypeError) throw new Error('Could not reach the Python backend.');
+      throw err;
+    }
+    return decodeSegmentMap(await loadImage(data.url), data.count);
+  }
+
+  function loadImage(url) {
+    return new Promise((resolve, reject) => {
+      const image = new Image();
+      image.onload = () => resolve(image);
+      image.onerror = () => reject(new Error('Could not load the segment map.'));
+      image.src = url;
+    });
+  }
+
+  // The map PNG encodes each pixel's segment id as R + 256 * G (see
+  // models/segmentation.py). `edges` flags pixels on a segment boundary
+  // (their id differs from a 4-neighbor's), precomputed once so hover
+  // redraws only have to look things up.
+  function decodeSegmentMap(image, count) {
+    const width = image.naturalWidth;
+    const height = image.naturalHeight;
+    const canvas = document.createElement('canvas');
+    canvas.width = width;
+    canvas.height = height;
+    const ctx = canvas.getContext('2d', { willReadFrequently: true });
+    ctx.drawImage(image, 0, 0);
+    const rgba = ctx.getImageData(0, 0, width, height).data;
+
+    const ids = new Uint16Array(width * height);
+    for (let i = 0; i < ids.length; i++) {
+      ids[i] = rgba[i * 4] + 256 * rgba[i * 4 + 1];
+    }
+
+    const edges = new Uint8Array(width * height);
+    for (let y = 0; y < height; y++) {
+      for (let x = 0; x < width; x++) {
+        const i = y * width + x;
+        const id = ids[i];
+        if ((x > 0 && ids[i - 1] !== id) ||
+            (x < width - 1 && ids[i + 1] !== id) ||
+            (y > 0 && ids[i - width] !== id) ||
+            (y < height - 1 && ids[i + width] !== id)) {
+          edges[i] = 1;
+        }
+      }
+    }
+
+    let maxId = 0;
+    for (let i = 0; i < ids.length; i++) if (ids[i] > maxId) maxId = ids[i];
+    return { width, height, ids, edges, count: Math.max(count || 0, maxId) };
+  }
+
+  function resizeSegmentCanvas(segMap) {
+    segmentCanvas.width = segMap.width;
+    segmentCanvas.height = segMap.height;
+  }
+
+  function clearSegmentCanvas() {
+    const ctx = segmentCanvas.getContext('2d');
+    ctx.clearRect(0, 0, segmentCanvas.width, segmentCanvas.height);
+  }
+
+  // Paints the overlay for a label map: every segment outlined, `hoverId`
+  // highlighted, `selected` segments filled + outlined in green. Shared by
+  // the modal (live) and thumbnails/Explain (hoverId 0).
+  function paintSegmentOverlay(imageData, segMap, selected, hoverId) {
+    const { ids, edges } = segMap;
+    const out = imageData.data;
+    for (let i = 0; i < ids.length; i++) {
+      const id = ids[i];
+      const isSelected = id !== 0 && selected.has(id);
+      let color = null;
+      if (edges[i]) {
+        color = isSelected ? SEGMENT_SELECTED_EDGE
+          : id === hoverId && id !== 0 ? SEGMENT_HOVER_EDGE
+          : SEGMENT_EDGE;
+      } else if (isSelected) {
+        color = SEGMENT_SELECTED_FILL;
+      } else if (id === hoverId && id !== 0) {
+        color = SEGMENT_HOVER_FILL;
+      }
+      const o = i * 4;
+      if (color) {
+        out[o] = color[0];
+        out[o + 1] = color[1];
+        out[o + 2] = color[2];
+        out[o + 3] = color[3];
+      } else {
+        out[o + 3] = 0;
+      }
+    }
+  }
+
+  function renderSegmentOverlay() {
+    const state = annotateState;
+    if (!state || !state.segMap) return;
+    const ctx = segmentCanvas.getContext('2d');
+    const imageData = ctx.createImageData(state.segMap.width, state.segMap.height);
+    paintSegmentOverlay(imageData, state.segMap, state.segmentIds, state.hoverId);
+    ctx.putImageData(imageData, 0, 0);
+  }
+
+  function segmentIdAt(e) {
+    const segMap = annotateState?.segMap;
+    if (!segMap) return 0;
+    const rect = segmentCanvas.getBoundingClientRect();
+    const x = Math.floor(((e.clientX - rect.left) / rect.width) * segMap.width);
+    const y = Math.floor(((e.clientY - rect.top) / rect.height) * segMap.height);
+    if (x < 0 || y < 0 || x >= segMap.width || y >= segMap.height) return 0;
+    return segMap.ids[y * segMap.width + x];
+  }
+
+  segmentCanvas.addEventListener('mousemove', (e) => {
+    if (!annotateState || annotateState.mode !== 'segments') return;
+    const id = segmentIdAt(e);
+    annotateCanvasWrap.classList.toggle('over-segment', id !== 0);
+    if (id === annotateState.hoverId) return;
+    annotateState.hoverId = id;
+    renderSegmentOverlay();
+  });
+
+  segmentCanvas.addEventListener('mouseleave', () => {
+    if (!annotateState) return;
+    annotateCanvasWrap.classList.remove('over-segment');
+    if (annotateState.hoverId === 0) return;
+    annotateState.hoverId = 0;
+    renderSegmentOverlay();
+  });
+
+  segmentCanvas.addEventListener('click', (e) => {
+    if (!annotateState || annotateState.mode !== 'segments') return;
+    const id = segmentIdAt(e);
+    if (!id) return;
+    const selected = annotateState.segmentIds;
+    if (selected.has(id)) selected.delete(id);
+    else selected.add(id);
+    renderSegmentOverlay();
+  });
+
+  // ---- bounding boxes ---------------------------------------------------
 
   function renderAnnotateBoxes() {
     annotateCanvasWrap.querySelectorAll('.annotate-box').forEach((el) => el.remove());
@@ -813,13 +1297,14 @@
     el.style.height = `${box.height * 100}%`;
   }
 
-  // Drag-to-draw: mousedown starts a box at the pointer, mousemove resizes
-  // it, mouseup commits it (dropped if it never grew past a tiny threshold,
-  // so a stray click doesn't leave a zero-size box behind).
+  // Drag-to-draw (boxes mode only): mousedown starts a box at the pointer,
+  // mousemove resizes it, mouseup commits it (dropped if it never grew past
+  // a tiny threshold, so a stray click doesn't leave a zero-size box behind).
   let drawing = null; // { startX, startY, el }
 
   annotateCanvasWrap.addEventListener('mousedown', (e) => {
-    if (!annotateState || (e.target !== annotateCanvasWrap && e.target !== annotateImage)) return;
+    if (!annotateState || annotateState.mode !== 'boxes') return;
+    if (e.target !== annotateCanvasWrap && e.target !== annotateImage) return;
     e.preventDefault();
 
     const rect = annotateCanvasWrap.getBoundingClientRect();
@@ -860,7 +1345,7 @@
     const rect = drawing.rect;
 
     // Too small to be an intentional box (e.g. a plain click) -> discard.
-    if (!rect || rect.width < 0.02 || rect.height < 0.02) {
+    if (!annotateState || !rect || rect.width < 0.02 || rect.height < 0.02) {
       drawing.el.remove();
       drawing = null;
       return;
@@ -873,32 +1358,45 @@
     drawing = null;
   });
 
+  // ---- clear / save -----------------------------------------------------
+
   annotateClearBtn.addEventListener('click', () => {
     if (!annotateState) return;
-    annotateState.boxes = [];
-    renderAnnotateBoxes();
+    if (annotateState.mode === 'segments') {
+      annotateState.segmentIds = new Set();
+      renderSegmentOverlay();
+    } else {
+      annotateState.boxes = [];
+      renderAnnotateBoxes();
+    }
   });
 
   annotateSaveBtn.addEventListener('click', () => {
     saveAnnotations();
   });
 
+  // Saves ONLY the active method's selection — one method per frame, so
+  // this replaces whatever the other method had stored for it.
   async function saveAnnotations() {
     if (!annotateState || !currentVideoName) return;
-    const { card, label, url, boxes } = annotateState;
+    const { card, label, url, mode } = annotateState;
+    const annotation = mode === 'segments'
+      ? { mode, boxes: [], segment_ids: [...annotateState.segmentIds].sort((a, b) => a - b) }
+      : { mode, boxes: annotateState.boxes, segment_ids: [] };
 
     annotateSaveBtn.disabled = true;
     try {
       const res = await fetch('/api/annotations', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ video_name: currentVideoName, label, boxes }),
+        body: JSON.stringify({ video_name: currentVideoName, label, ...annotation }),
       });
       if (!res.ok) throw new Error(`Save failed: ${res.status}`);
 
-      showToast('Bounding boxes saved.');
-      await updateCardThumbnail(card, url, boxes);
-      card.classList.toggle('has-boxes', boxes.length > 0);
+      const empty = annotationIsEmpty(annotation);
+      showToast(empty ? 'Annotation cleared.' : mode === 'segments' ? 'Segments saved.' : 'Bounding boxes saved.');
+      await updateCardThumbnail(card, url, empty ? null : annotation);
+      card.classList.toggle('has-annotation', !empty);
       updateFeedbackAvailability();
       closeAnnotateModal();
     } catch (err) {
@@ -909,21 +1407,24 @@
   }
 
   // Replaces a result card's thumbnail with the frame re-rendered with its
-  // boxes burned into the pixels (so object-fit: cover crops box and frame
-  // together, consistently), or restores the clean frame if boxes is empty.
-  // img.dataset.originalSrc keeps pointing at the clean frame either way,
-  // so re-opening the annotate tool always starts from unmarked pixels.
-  async function updateCardThumbnail(card, cleanUrl, boxes) {
+  // annotation burned into the pixels (so object-fit: cover crops it and
+  // the frame together, consistently), or restores the clean frame if
+  // there is none. img.dataset.originalSrc keeps pointing at the clean
+  // frame either way, so re-opening the annotate tool always starts from
+  // unmarked pixels.
+  async function updateCardThumbnail(card, cleanUrl, annotation) {
     const img = card.querySelector('img');
     if (!img) return;
 
-    if (!boxes.length) {
+    if (annotationIsEmpty(annotation)) {
       img.src = cleanUrl;
       return;
     }
 
     try {
-      img.src = await renderBoxesOntoImage(cleanUrl, boxes);
+      img.src = annotation.mode === 'segments'
+        ? await renderSegmentsOntoImage(cleanUrl, card.dataset.frameLabel, annotation.segment_ids)
+        : await renderBoxesOntoImage(cleanUrl, annotation.boxes);
     } catch (err) {
       // Rendering failed (e.g. image failed to (re)load) — leave the
       // thumbnail as it was rather than break the card.
@@ -959,6 +1460,31 @@
     });
   }
 
+  // Same idea as renderBoxesOntoImage, for selected segments: the frame
+  // with only the selected segments filled + outlined in green (other
+  // segments' outlines are left out — on a thumbnail they're just noise).
+  async function renderSegmentsOntoImage(url, label, segmentIds) {
+    const [image, segMap] = await Promise.all([loadImage(url), getSegmentMap(label)]);
+    const selected = new Set(segmentIds);
+
+    const overlay = document.createElement('canvas');
+    overlay.width = segMap.width;
+    overlay.height = segMap.height;
+    const overlayCtx = overlay.getContext('2d');
+    const imageData = overlayCtx.createImageData(segMap.width, segMap.height);
+    const selectedOnly = { ...segMap, edges: segMap.edges.map((edge, i) => (edge && selected.has(segMap.ids[i]) ? 1 : 0)) };
+    paintSegmentOverlay(imageData, selectedOnly, selected, 0);
+    overlayCtx.putImageData(imageData, 0, 0);
+
+    const canvas = document.createElement('canvas');
+    canvas.width = image.naturalWidth;
+    canvas.height = image.naturalHeight;
+    const ctx = canvas.getContext('2d');
+    ctx.drawImage(image, 0, 0);
+    ctx.drawImage(overlay, 0, 0, canvas.width, canvas.height);
+    return canvas.toDataURL('image/jpeg', 0.85);
+  }
+
   annotateModalClose.addEventListener('click', closeAnnotateModal);
 
   annotateModal.addEventListener('click', (e) => {
@@ -973,6 +1499,9 @@
     annotateModal.hidden = true;
     annotateState = null;
     annotateCanvasWrap.querySelectorAll('.annotate-box').forEach((el) => el.remove());
+    annotateCanvasWrap.classList.remove('over-segment');
+    clearSegmentCanvas();
+    setSegmentStatus(null);
   }
 
   function resetSearchResults() {
@@ -988,6 +1517,7 @@
     kSlider.value = DEFAULT_K;
     kValueEl.textContent = DEFAULT_K;
     searchResults.innerHTML = '';
+    clearShotHighlight();
     const p = document.createElement('p');
     p.className = 'results-placeholder';
     p.textContent = "Search results will appear here as frames linked to the video's markers.";
@@ -1035,12 +1565,13 @@
   }
 
   // Feedback needs at least one negative selection ("Select frames") or at
-  // least one bounding box saved on some frame in the current result set
-  // (its own, more specific positive signal) -- either is enough on its own.
+  // least one annotation (segments or bounding boxes) saved on some frame in
+  // the current result set (its own, more specific positive signal) --
+  // either is enough on its own.
   function updateFeedbackAvailability() {
     const hasNegativeSelection = selectedFrames.size > 0;
-    const hasBoundingBoxes = !!searchResults.querySelector('.result-card.has-boxes');
-    feedbackBtn.disabled = !hasNegativeSelection && !hasBoundingBoxes;
+    const hasAnnotation = !!searchResults.querySelector('.result-card.has-annotation');
+    feedbackBtn.disabled = !hasNegativeSelection && !hasAnnotation;
   }
 
   // Explain only makes sense once feedback has actually reshaped the current
@@ -1116,7 +1647,7 @@
         positiveLabels,
         negativeLabels,
         queryVector: data.query_vector || null,
-        boxesByLabel: data.boxes || {}, // needed by Explain -- the memory file itself gets cleared
+        annotationsByLabel: data.annotations || {}, // needed by Explain -- the memory file itself gets cleared
       };
       explainCache = null; // this feedback round is new -- any cached captions are stale
       updateExplainAvailability();
@@ -1175,15 +1706,18 @@
   // (POST /api/explain -> server.py -> models/search.py's explain_feedback,
   // the same CaptionVLMRelevanceFeedback pipeline as
   // checkpoints/relevance_feedback_checkpoint.py):
-  //   - "Kept" (positive) only shows frames that had a bounding box drawn
-  //     on them, captioned from ONLY that box's crop -- a positive frame
-  //     with no box was just left unselected, not a specific enough
+  //   - "Kept" (positive) only shows frames that were annotated, captioned
+  //     from ONLY what was marked (box crops, or the selected segments
+  //     with every other pixel erased) -- a positive frame with no
+  //     annotation was just left unselected, not a specific enough
   //     signal to explain.
   //   - "Ruled out" (negative) shows every negative frame regardless,
-  //     falling back to the whole frame when it has no box -- a negative
-  //     selection is itself a deliberate, specific-enough signal.
-  // Either way, a frame with boxes is shown here with them drawn over it
-  // (renderBoxesOntoImage, same as the result-card thumbnails).
+  //     falling back to the whole frame when it has no annotation -- a
+  //     negative selection is itself a deliberate, specific-enough signal.
+  // A frame with boxes is shown with them drawn over it
+  // (renderBoxesOntoImage, same as the result-card thumbnails); a frame
+  // with segments is shown as the erased-background image the query
+  // update actually used.
   // ---------------------------------------------------------------------
 
   explainBtn.addEventListener('click', () => {
@@ -1228,7 +1762,7 @@
           query: lastSearchQuery,
           positive_labels: lastFeedback.positiveLabels,
           negative_labels: lastFeedback.negativeLabels,
-          boxes: lastFeedback.boxesByLabel,
+          annotations: lastFeedback.annotationsByLabel,
         }),
       });
       data = await res.json();
@@ -1263,7 +1797,7 @@
     }
 
     if (positive.length) {
-      explainModalBody.appendChild(buildExplainSection('Kept (bounding boxes)', 'positive', positive));
+      explainModalBody.appendChild(buildExplainSection('Kept (annotated)', 'positive', positive));
     }
     if (negative.length) {
       explainModalBody.appendChild(buildExplainSection('Ruled out', 'negative', negative));

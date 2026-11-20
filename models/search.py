@@ -1,7 +1,7 @@
 import json
 import os
 import re
-from typing import Any, Dict, List, Optional
+from typing import Any, Dict, List, Optional, Tuple
 
 import numpy as np
 from PIL import Image
@@ -17,9 +17,10 @@ import torch.nn.functional as F
 import faiss
 faiss.omp_set_num_threads(1)
 
-from models.annotation import get_boxes
+from models.annotation import get_annotation
 from models.configs import load_vlm_wrapper
 from models.frame_extractor import frames_dir_for_video, get_video_fps
+from models.segmentation import build_selected_segments_image
 from models.relevance_feedback import (
     CaptionVLMRelevanceFeedback,
     ImageEmbeddingRelevanceFeedback,
@@ -84,6 +85,52 @@ def embed_query(
 
 def frame_path_for_label(video_path: str, label: str) -> str:
     return os.path.join(frames_dir_for_video(video_path), label)
+
+
+def prepare_annotation(
+    video_path: str, label: str, annotation: Optional[Dict[str, Any]]
+) -> Optional[Dict[str, Any]]:
+    """
+    Resolves one frame's (normalized -- models/annotation.py) annotation
+    into what the feedback/explain code actually feeds a model:
+      - "boxes": unchanged -- crops come straight from the frame;
+      - "segments": writes the frame with every unselected pixel erased
+        (models/segmentation.py's build_selected_segments_image) and adds
+        selected_path (that image) and bbox (the selection's bounding box,
+        same {x, y, width, height} fraction format as a drawn box).
+    Returns None when there's nothing usable (no annotation, or segment ids
+    that no longer match a label map) -- callers then fall back to the
+    whole frame, same as an unannotated one.
+    """
+    if not annotation:
+        return None
+    if annotation["mode"] == "boxes":
+        return annotation if annotation["boxes"] else None
+
+    selected_path, bbox = build_selected_segments_image(
+        video_path, label, frame_path_for_label(video_path, label), annotation["segment_ids"]
+    )
+    if selected_path is None:
+        return None
+    return {**annotation, "selected_path": selected_path, "bbox": bbox}
+
+
+def annotation_crops(video_path: str, label: str, annotation: Dict[str, Any]) -> List[Image.Image]:
+    """
+    The image(s) a prepared annotation contributes as feedback samples:
+    one crop per drawn box, or, for segments, a single crop of the
+    selection's bounding box out of the erased-background image -- all the
+    selected segments of a frame together form one sample (they're usually
+    parts of the same thing -- a shirt, a cap, a pair of jeans). Cropping
+    to the selection, rather than embedding the full erased frame, keeps a
+    small object from shrinking to a few pixels (or being cut off by the
+    retrieval model's center crop) once the image is resized for it.
+    """
+    if annotation["mode"] == "segments":
+        selected_image = Image.open(annotation["selected_path"]).convert("RGB")
+        return crop_annotation_boxes(selected_image, [annotation["bbox"]])
+    frame_image = Image.open(frame_path_for_label(video_path, label)).convert("RGB")
+    return crop_annotation_boxes(frame_image, annotation["boxes"])
 
 
 def _search_index(
@@ -151,6 +198,7 @@ def compute_feedback_query_vector(
     query: str,
     positive_labels: List[str],
     negative_labels: List[str],
+    annotations_by_label: Optional[Dict[str, Dict[str, Any]]] = None,
     model_family: str = "clip",
     model_id: Optional[str] = None,
     device: Optional[str] = None,
@@ -164,18 +212,24 @@ def compute_feedback_query_vector(
         updated = alpha*query + beta_specific*positive_specific
                   + beta_generalist*positive_generalist - gamma*negative
 
-    A label with bounding boxes saved via the GUI's annotate tool
-    (POST /api/annotations, models/annotation.py) is represented ONLY by
-    those boxes -- its whole frame is dropped entirely, replaced by one
-    crop per box (crop_annotation_boxes), each its own sample (multiple
-    boxes on one frame contribute multiple samples, not one pooled one).
-    On the positive side this specific (box-cropped) signal is kept as its
-    own average, pulled with beta_specific -- a stronger weight than
-    beta_generalist, the whole-frame positive average, since a box marks
-    exactly what the user wants rather than "somewhere in this frame".
-    The negative side stays a single pooled average (whole frames +
-    box crops together, weighted by gamma) -- unlike positive, it isn't
-    split by specificity.
+    A label annotated via the GUI's annotate tool (POST /api/annotations,
+    models/annotation.py) is represented ONLY by that annotation -- its
+    whole frame is dropped entirely, replaced by annotation_crops(): one
+    crop per bounding box (each its own sample -- multiple boxes on one
+    frame contribute multiple samples, not one pooled one), or, for SAM
+    segments, one image of just the selected segments with every other
+    pixel erased. On the positive side this specific signal is kept as
+    its own average, pulled with beta_specific -- a stronger weight than
+    beta_generalist, the whole-frame positive average, since an
+    annotation marks exactly what the user wants rather than "somewhere
+    in this frame". The negative side stays a single pooled average
+    (whole frames + annotation crops together, weighted by gamma) --
+    unlike positive, it isn't split by specificity.
+
+    annotations_by_label carries already-prepared annotations
+    (prepare_annotation) -- server.py's handle_feedback passes them since
+    it needs them for its response anyway. When None, they're read from
+    the annotations memory file here.
 
     Returns a (1, dim) float32, L2-normalized vector, ready for
     _search_index / search_with_vector -- split out from
@@ -194,14 +248,21 @@ def compute_feedback_query_vector(
         query_embeds = wrapper.get_text_embeddings(text_inputs)
     query_embeds = F.normalize(query_embeds, p=2, dim=-1)
 
+    if annotations_by_label is None:
+        annotations_by_label = {
+            label: prepared
+            for label in positive_labels + negative_labels
+            for prepared in [prepare_annotation(video_path, label, get_annotation(video_path, video_name, label))]
+            if prepared
+        }
+
     def split_paths_and_crops(labels):
         whole_frame_paths = []
         crops = []
         for label in labels:
-            boxes = get_boxes(video_path, video_name, label)
-            if boxes:
-                frame_image = Image.open(frame_path_for_label(video_path, label)).convert("RGB")
-                crops.extend(crop_annotation_boxes(frame_image, boxes))
+            annotation = annotations_by_label.get(label)
+            if annotation:
+                crops.extend(annotation_crops(video_path, label, annotation))
             else:
                 whole_frame_paths.append(frame_path_for_label(video_path, label))
         return whole_frame_paths, crops
@@ -307,19 +368,32 @@ def _boxes_to_annotator_json(
     ]
 
 
+def _caption_source(
+    video_path: str, label: str, annotation: Optional[Dict[str, Any]]
+) -> Tuple[str, Optional[List[Dict[str, float]]]]:
+    """(image to caption, boxes within it to caption from) for one label:
+    the erased-background image cropped to the selection for segments, the
+    frame and its drawn boxes for boxes, the whole frame otherwise."""
+    if annotation and annotation["mode"] == "segments":
+        return annotation["selected_path"], [annotation["bbox"]]
+    boxes = annotation["boxes"] if annotation else None
+    return frame_path_for_label(video_path, label), boxes
+
+
 def _explain_labels(
     video_path: str,
     query: str,
     labels: List[str],
-    boxes_by_label: Dict[str, List[Dict[str, float]]],
+    annotations_by_label: Dict[str, Dict[str, Any]],
     feedback: CaptionVLMRelevanceFeedback,
 ) -> List[Dict[str, Any]]:
     if not labels:
         return []
 
-    paths = [frame_path_for_label(video_path, label) for label in labels]
+    sources = [_caption_source(video_path, label, annotations_by_label.get(label)) for label in labels]
+    paths = [path for path, _ in sources]
     annotator_json_boxes_list = [
-        _boxes_to_annotator_json(boxes_by_label.get(label), feedback.img_size) for label in labels
+        _boxes_to_annotator_json(boxes, feedback.img_size) for _, boxes in sources
     ]
 
     # Every box (or whole-frame fallback) is tagged "Relevant" regardless of
@@ -341,13 +415,18 @@ def _explain_labels(
     # string so the gallery still shows one card per frame.
     entries = []
     caption_idx = 0
-    for label, boxes in zip(labels, annotator_json_boxes_list):
+    for label, path, boxes in zip(labels, paths, annotator_json_boxes_list):
         frame_captions = captions[caption_idx:caption_idx + len(boxes)]
         caption_idx += len(boxes)
+        annotation = annotations_by_label.get(label)
         entries.append({
             "label": label,
             "caption": _truncate_words("; ".join(frame_captions), EXPLAIN_CAPTION_MAX_WORDS),
-            "boxes": boxes_by_label.get(label),
+            "mode": annotation["mode"] if annotation else None,
+            # Drawn over the frame in the gallery -- segments need none,
+            # their image already shows only what was selected.
+            "boxes": annotation["boxes"] if annotation and annotation["mode"] == "boxes" else None,
+            "image_path": path,
         })
     return entries
 
@@ -357,7 +436,7 @@ def explain_feedback(
     query: str,
     positive_labels: List[str],
     negative_labels: List[str],
-    boxes_by_label: Optional[Dict[str, List[Dict[str, float]]]] = None,
+    annotations_by_label: Optional[Dict[str, Dict[str, Any]]] = None,
     model_family: str = "clip",
     model_id: Optional[str] = None,
     captioning_model_family: str = "llava",
@@ -371,27 +450,28 @@ def explain_feedback(
     compute_feedback_query_vector itself updates the query from raw image
     embeddings, not these generated captions.
 
-    A label with boxes in `boxes_by_label` is captioned from ONLY its box
-    crop(s) -- what the user specifically circled -- instead of the whole
-    frame. boxes_by_label should be the {label: [boxes...]} a feedback
-    round's own /api/feedback response carries (server.py's handle_feedback),
-    since by the time Explain runs the annotations memory file those boxes
-    came from has typically already been cleared (clear_annotations).
+    An annotated label is captioned from ONLY what the user marked -- its
+    box crop(s), or its selected SAM segments with every other pixel
+    erased -- instead of the whole frame. annotations_by_label holds
+    prepared annotations (prepare_annotation) rebuilt from what a feedback
+    round's own /api/feedback response carried (server.py's
+    handle_explain), since by the time Explain runs the annotations memory
+    file has typically already been cleared (clear_annotations).
 
-    The positive side only explains labels that HAVE boxes -- a positive
-    frame with no box was kept just by being left unselected, which isn't
-    a specific enough signal to caption meaningfully, so it's dropped from
-    the gallery entirely rather than falling back to a whole-frame caption.
-    The negative side keeps explaining every label regardless (whole frame
-    when it has no box), since a negative selection is itself a deliberate,
-    specific signal on its own.
+    The positive side only explains labels that HAVE an annotation -- a
+    positive frame without one was kept just by being left unselected,
+    which isn't a specific enough signal to caption meaningfully, so it's
+    dropped from the gallery entirely rather than falling back to a
+    whole-frame caption. The negative side keeps explaining every label
+    regardless (whole frame when it has no annotation), since a negative
+    selection is itself a deliberate, specific signal on its own.
 
     Captions are truncated to EXPLAIN_CAPTION_MAX_WORDS words: the prompt
     already asks for "fewer than 25 words", but this small, fast captioning
     model doesn't reliably honor that on its own.
     """
-    boxes_by_label = boxes_by_label or {}
-    positive_labels = [label for label in positive_labels if boxes_by_label.get(label)]
+    annotations_by_label = annotations_by_label or {}
+    positive_labels = [label for label in positive_labels if annotations_by_label.get(label)]
 
     if not positive_labels and not negative_labels:
         return {"positive": [], "negative": []}
@@ -408,6 +488,6 @@ def explain_feedback(
     )
 
     return {
-        "positive": _explain_labels(video_path, query, positive_labels, boxes_by_label, feedback),
-        "negative": _explain_labels(video_path, query, negative_labels, boxes_by_label, feedback),
+        "positive": _explain_labels(video_path, query, positive_labels, annotations_by_label, feedback),
+        "negative": _explain_labels(video_path, query, negative_labels, annotations_by_label, feedback),
     }

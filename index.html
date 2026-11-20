@@ -17,7 +17,6 @@
         Load video
         <input type="file" id="videoFileInput" accept="video/*" hidden>
       </label>
-      <button id="createFaissBtn" class="file-btn" title="Build a FAISS index for the loaded video" disabled>Create FAISS</button>
     </div>
   </header>
 
@@ -51,6 +50,7 @@
       <div class="timeline-wrapper">
         <div id="timelineTrack" class="timeline-track">
           <div id="timelineProgress" class="timeline-progress"></div>
+          <div id="shotHighlight" class="shot-highlight" hidden></div>
           <div id="timelineHover" class="timeline-hover" hidden></div>
           <div id="pinsLayer" class="pins-layer"></div>
         </div>
@@ -107,14 +107,38 @@
       <button id="annotateModalClose" class="modal-close" title="Close">✕</button>
     </div>
     <div id="annotateModalBody" class="modal-body annotate-modal-body">
-      <div id="annotateCanvasWrap" class="annotate-canvas-wrap">
-        <img id="annotateImage" alt="">
+      <div class="annotate-mode-toggle" role="radiogroup" aria-label="Annotation method">
+        <button type="button" class="annotate-mode-btn active" data-mode="segments" role="radio" aria-checked="true" title="Click SAM segments to mark what is relevant">Segments</button>
+        <button type="button" class="annotate-mode-btn" data-mode="boxes" role="radio" aria-checked="false" title="Draw bounding boxes around what is relevant">Bounding box</button>
       </div>
-      <p class="hint">Click and drag on the image to draw a bounding box. Click a box's ✕ to remove it.</p>
+      <div id="annotateCanvasWrap" class="annotate-canvas-wrap mode-segments">
+        <img id="annotateImage" alt="">
+        <canvas id="segmentCanvas" class="segment-canvas"></canvas>
+        <div id="segmentStatus" class="segment-status" hidden></div>
+      </div>
+      <p id="annotateHint" class="hint"></p>
     </div>
     <div class="annotate-modal-footer">
-      <button id="annotateClearBtn" class="modal-btn" title="Remove all boxes">Clear boxes</button>
-      <button id="annotateSaveBtn" class="modal-btn primary" title="Save bounding boxes">Save</button>
+      <button id="annotateClearBtn" class="modal-btn" title="Clear the current selection">Clear</button>
+      <button id="annotateSaveBtn" class="modal-btn primary" title="Save this annotation">Save</button>
+    </div>
+  </div>
+</div>
+
+<!-- Shown while a video is being uploaded / processed (frames + FAISS
+     index); blocks the whole interface until it's ready to use. -->
+<div id="processingOverlay" class="processing-overlay" hidden>
+  <div class="processing-card" role="dialog" aria-modal="true" aria-labelledby="processingTitle" aria-live="polite">
+    <div id="processingSpinner" class="processing-spinner"></div>
+    <h2 id="processingTitle">Processing video…</h2>
+    <p id="processingStage" class="processing-stage"></p>
+    <div id="processingBarTrack" class="processing-bar-track">
+      <div id="processingBar" class="processing-bar"></div>
+    </div>
+    <p id="processingDetail" class="processing-detail"></p>
+    <div id="processingActions" class="processing-actions" hidden>
+      <button id="processingCloseBtn" class="modal-btn">Close</button>
+      <button id="processingRetryBtn" class="modal-btn primary">Retry</button>
     </div>
   </div>
 </div>

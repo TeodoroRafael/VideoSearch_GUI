@@ -3,3 +3,4 @@ RTL Data/
 database/
 __pycache__/
 *.pyc
+checkpoints/*.pt

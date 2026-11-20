@@ -54,8 +54,9 @@ def get_image_paths(data_dir):
     return image_paths
 
 
-def encode_images(vlm_wrapper, image_paths, batch_size):
+def encode_images(vlm_wrapper, image_paths, batch_size, progress=None):
     # This function converts all images into dense embedding vectors.
+    # progress(done, total), if given, is called after each mini-batch.
     features = []
     paths = []
     
@@ -82,6 +83,8 @@ def encode_images(vlm_wrapper, image_paths, batch_size):
             features.append(outputs.cpu().numpy())
         # Persist only the paths that produced embeddings so ids stay aligned.
         paths.extend(valid_paths)
+        if progress:
+            progress(min(i + batch_size, len(image_paths)), len(image_paths))
     
     return np.vstack(features), paths
 
@@ -237,12 +240,17 @@ def build_index_for_frames(
     model_id: str = None,
     batch_size: int = 32,
     device: str = None,
+    progress=None,
 ) -> str:
     """
     Encode every image in `frames_dir` (the shot-boundary frames extracted
     for `video_path`) and save the resulting FAISS index as
     `<video_name>.faiss` next to the video (and its shot-boundaries json),
     not inside `frames_dir`. Returns the index path.
+
+    progress(done, total) is forwarded to encode_images. The id map is
+    written before the .faiss file, so an existing .faiss always means a
+    complete index (has_faiss_index is what decides a video is ready).
     """
     if device is None:
         device = 'cuda' if torch.cuda.is_available() else 'cpu'
@@ -250,20 +258,17 @@ def build_index_for_frames(
     image_paths = get_image_paths(frames_dir)
 
     # Cached across calls (shared with models/search.py) — see
-    # load_vlm_wrapper() — so a search right after Create FAISS reuses the
+    # load_vlm_wrapper() — so a search right after processing reuses the
     # model this just loaded instead of loading it again.
     wrapper = load_vlm_wrapper(model_family, model_id, device)
 
-    features, paths = encode_images(wrapper, image_paths, batch_size)
+    features, paths = encode_images(wrapper, image_paths, batch_size, progress=progress)
     feature_dim = features.shape[1]
 
     labels = build_image_labels(paths, frames_dir, id_source='filename')
     faiss_ids = labels_to_faiss_ids(labels)
 
     index = create_faiss_index(features, feature_dim, index_type='flat_ip', ids=faiss_ids)
-
-    index_path = faiss_index_path(video_path, video_name)
-    faiss.write_index(index, index_path)
 
     video_dir = os.path.dirname(os.path.abspath(video_path))
     id_map_path = os.path.join(video_dir, f"{video_name}_id_map.json")
@@ -276,6 +281,13 @@ def build_index_for_frames(
             f,
             indent=2,
         )
+
+    # Last, and via a temp file + rename: the .faiss file appearing is what
+    # marks the video as processed, so it must only ever exist complete.
+    index_path = faiss_index_path(video_path, video_name)
+    tmp_index_path = index_path + ".part"
+    faiss.write_index(index, tmp_index_path)
+    os.replace(tmp_index_path, index_path)
 
     print(f"Index created with {len(paths)} images and saved to {index_path}")
     return index_path

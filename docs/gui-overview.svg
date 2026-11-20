@@ -1,31 +1,36 @@
-<svg width="1200" height="800" viewBox="0 0 1200 800" xmlns="http://www.w3.org/2000/svg" font-family="Arial, Helvetica, sans-serif">
+<svg width="1200" height="1200" viewBox="0 0 1200 1200" xmlns="http://www.w3.org/2000/svg" font-family="Arial, Helvetica, sans-serif">
   <defs>
     <clipPath id="videoClip">
       <rect x="20" y="70" width="1160" height="270" rx="10" />
     </clipPath>
+    <clipPath id="annotClip">
+      <rect x="668" y="958" width="464" height="148" />
+    </clipPath>
+    <filter id="gray"><feColorMatrix type="saturate" values="0" /></filter>
   </defs>
+
+  <!-- ================= main window ================= -->
 
   <!-- page background -->
   <rect x="0" y="0" width="1200" height="800" fill="#14161c" />
 
-  <!-- topbar -->
+  <!-- topbar: "Load video" is the only entry point (upload + processing) -->
   <rect x="0" y="0" width="1200" height="50" fill="#1b1e27" />
   <line x1="0" y1="50" x2="1200" y2="50" stroke="#2c303a" stroke-width="1" />
   <text x="20" y="31" fill="#e7e9ee" font-size="17" font-weight="700">Video<tspan fill="#4f8cff">Search</tspan></text>
-  <rect x="960" y="12" width="100" height="26" rx="8" fill="#4f8cff" />
-  <text x="1010" y="29" fill="#ffffff" font-size="12" text-anchor="middle">Load video</text>
-  <rect x="1070" y="12" width="110" height="26" rx="8" fill="#4f8cff" />
-  <text x="1125" y="29" fill="#ffffff" font-size="12" text-anchor="middle">Create FAISS</text>
+  <rect x="1080" y="12" width="100" height="26" rx="8" fill="#4f8cff" />
+  <text x="1130" y="29" fill="#ffffff" font-size="12" text-anchor="middle">Load video</text>
 
-  <!-- video player -->
+  <!-- video player (a loaded video) -->
   <rect x="20" y="70" width="1160" height="270" rx="10" fill="#000000" />
-  <g clip-path="url(#videoClip)" opacity="0.55">
-    <circle cx="250" cy="205" r="70" fill="#222833" />
-    <polygon points="700,140 900,140 800,260" fill="#232a36" />
-    <rect x="950" y="170" width="150" height="70" fill="#1c222c" />
+  <g clip-path="url(#videoClip)">
+    <rect x="330" y="70" width="540" height="270" fill="#2a2f3a" />
+    <rect x="330" y="70" width="540" height="120" fill="#3a404c" />
+    <rect x="360" y="190" width="480" height="110" rx="14" fill="#4b5a52" />
+    <circle cx="470" cy="160" r="26" fill="#c9a98a" /><rect x="440" y="186" width="60" height="70" rx="14" fill="#e4e1d8" />
+    <circle cx="600" cy="150" r="24" fill="#d8c08a" /><rect x="572" y="174" width="56" height="74" rx="14" fill="#3b5fa8" />
+    <circle cx="720" cy="158" r="25" fill="#b98f6e" /><rect x="692" y="183" width="56" height="70" rx="14" fill="#9ea3ab" />
   </g>
-  <text x="600" y="200" fill="#9aa0ac" font-size="14" text-anchor="middle">No video loaded</text>
-  <text x="600" y="220" fill="#6b7280" font-size="11" text-anchor="middle">Click "Load video" to get started</text>
 
   <!-- controls bar -->
   <rect x="20" y="358" width="38" height="38" rx="8" fill="#4f8cff" />
@@ -34,7 +39,7 @@
   <rect x="66" y="358" width="38" height="38" rx="8" fill="#22262f" stroke="#2c303a" />
   <rect x="78" y="370" width="14" height="14" fill="#e7e9ee" />
 
-  <text x="118" y="381" fill="#9aa0ac" font-size="13" font-family="Menlo, monospace">01:12 / 05:30</text>
+  <text x="118" y="381" fill="#9aa0ac" font-size="13" font-family="Menlo, monospace">08:39 / 65:11</text>
 
   <rect x="990" y="358" width="98" height="38" rx="8" fill="#22262f" stroke="#2c303a" />
   <text x="1039" y="381" fill="#e7e9ee" font-size="12" text-anchor="middle">📌 Mark</text>
@@ -44,76 +49,171 @@
 
   <!-- timeline track -->
   <rect x="20" y="412" width="1160" height="40" rx="8" fill="#22262f" stroke="#2c303a" />
-  <rect x="20" y="412" width="440" height="40" rx="8" fill="#35507f" />
-  <line x1="460" y1="412" x2="460" y2="452" stroke="#ffffff" stroke-opacity="0.5" stroke-width="2" />
+  <rect x="20" y="412" width="174" height="40" rx="8" fill="#35507f" />
+  <!-- shot of the clicked result, highlighted on the track -->
+  <rect x="186" y="412" width="16" height="40" fill="#2ed3c6" fill-opacity="0.35" stroke="#2ed3c6" stroke-width="2" />
+  <line x1="194" y1="412" x2="194" y2="452" stroke="#ffffff" stroke-opacity="0.5" stroke-width="2" />
 
   <!-- pins on the timeline -->
-  <polygon points="190,452 184,440 196,440" fill="#ff9f43" />
-  <polygon points="520,452 514,440 526,440" fill="#ff9f43" />
-  <polygon points="860,452 854,440 866,440" fill="#ff9f43" />
+  <polygon points="330,452 324,440 336,440" fill="#ff9f43" />
+  <polygon points="620,452 614,440 626,440" fill="#ff9f43" />
+  <polygon points="900,452 894,440 906,440" fill="#ff9f43" />
 
-  <text x="20" y="478" fill="#9aa0ac" font-size="11">Hover over the track to preview the frame in the player. Click to seek. Shortcuts: Space = play/pause, A = add pin.</text>
+  <text x="20" y="478" fill="#9aa0ac" font-size="11">Hover over the track to preview the frame in the player. Click to seek. Right-click a marker to remove it. Shortcuts: Space = play/pause, A = add pin.</text>
 
   <!-- search section -->
   <line x1="0" y1="502" x2="1200" y2="502" stroke="#2c303a" stroke-width="1" />
   <rect x="0" y="502" width="1200" height="298" fill="#1b1e27" />
 
-  <text x="20" y="540" fill="#e7e9ee" font-size="14" font-weight="700">Search in video</text>
+  <text x="20" y="543" fill="#e7e9ee" font-size="14" font-weight="700">Search in video</text>
   <rect x="160" y="522" width="360" height="32" rx="8" fill="#22262f" stroke="#2c303a" />
-  <text x="174" y="543" fill="#6b7280" font-size="12">Search by marker, keyword...</text>
-  <rect x="530" y="522" width="90" height="32" rx="8" fill="#4f8cff" />
-  <text x="575" y="543" fill="#ffffff" font-size="12" text-anchor="middle">🔍 Search</text>
+  <text x="174" y="543" fill="#9aa0ac" font-size="12">people on a couch</text>
+  <rect x="530" y="522" width="104" height="32" rx="8" fill="#4f8cff" />
+  <text x="582" y="543" fill="#ffffff" font-size="12" text-anchor="middle">New search</text>
 
   <!-- results (k) slider -->
   <text x="945" y="543" fill="#9aa0ac" font-size="12">Results: <tspan fill="#e7e9ee" font-weight="700">5</tspan></text>
   <rect x="1058" y="536" width="110" height="4" rx="2" fill="#22262f" stroke="#2c303a" />
   <circle cx="1068" cy="538" r="7" fill="#4f8cff" />
 
-  <!-- result cards -->
+  <!-- result cards ("Select frames" mode is on: annotate buttons visible) -->
+
+  <!-- card 1: annotated with segments (green border, selection burned into the thumbnail) -->
   <g>
-    <rect x="20" y="576" width="170" height="130" rx="8" fill="#22262f" stroke="#3ecf5e" stroke-width="2" />
-    <rect x="20" y="576" width="170" height="96" rx="8" fill="#0c0e12" />
-    <circle cx="105" cy="624" r="22" fill="#2a3140" />
-    <!-- a saved bounding box, drawn over the thumbnail -->
-    <rect x="55" y="600" width="80" height="44" fill="#3ecf5e" fill-opacity="0.15" stroke="#3ecf5e" stroke-width="2" />
-    <!-- annotate (crayon) button, top-right of the thumbnail -->
+    <rect x="20" y="576" width="170" height="130" rx="8" fill="#22262f" stroke="#3ecf5e" stroke-width="3" />
+    <rect x="21.5" y="577.5" width="167" height="94" rx="7" fill="#0c0e12" />
+    <rect x="21.5" y="577.5" width="167" height="40" fill="#3a404c" />
+    <rect x="35" y="625" width="140" height="40" rx="6" fill="#4b5a52" />
+    <circle cx="80" cy="610" r="10" fill="#c9a98a" stroke="#3ecf5e" stroke-width="2" />
+    <path d="M66 620 h28 v26 h-28 z" fill="#3ecf5e" fill-opacity="0.45" stroke="#3ecf5e" stroke-width="2" />
+    <circle cx="125" cy="606" r="9" fill="#d8c08a" /><rect x="114" y="616" width="22" height="28" rx="6" fill="#3b5fa8" />
     <rect x="166" y="580" width="20" height="20" rx="5" fill="#000000" fill-opacity="0.55" stroke="#ffffff" stroke-opacity="0.25" />
     <text x="176" y="594" font-size="11" text-anchor="middle">🖍️</text>
-    <text x="30" y="694" fill="#e7e9ee" font-size="11">Marker 1</text>
-    <text x="30" y="710" fill="#9aa0ac" font-size="10" font-family="Menlo, monospace">00:12</text>
+    <text x="30" y="690" fill="#e7e9ee" font-size="12" font-weight="600">08:39</text>
+    <text x="30" y="703" fill="#9aa0ac" font-size="10" font-family="Menlo, monospace">similarity 0.312</text>
   </g>
+
+  <!-- card 2: plain result, its shot highlighted on the timeline (teal outline) -->
   <g>
-    <rect x="200" y="576" width="170" height="130" rx="8" fill="#22262f" stroke="#2c303a" />
-    <rect x="200" y="576" width="170" height="96" rx="8" fill="#0c0e12" />
-    <polygon points="245,650 285,600 330,650" fill="#2a3140" />
-    <text x="210" y="694" fill="#e7e9ee" font-size="11">Marker 2</text>
-    <text x="210" y="710" fill="#9aa0ac" font-size="10" font-family="Menlo, monospace">01:47</text>
+    <rect x="200" y="576" width="170" height="130" rx="8" fill="#22262f" stroke="#2ed3c6" stroke-width="2" />
+    <rect x="201" y="577" width="168" height="95" rx="7" fill="#0c0e12" />
+    <rect x="201" y="577" width="168" height="45" fill="#2f3542" />
+    <circle cx="250" cy="618" r="11" fill="#c9a98a" /><rect x="238" y="629" width="24" height="32" rx="7" fill="#e4e1d8" />
+    <circle cx="320" cy="614" r="10" fill="#b98f6e" /><rect x="309" y="624" width="22" height="34" rx="7" fill="#9ea3ab" />
+    <rect x="346" y="580" width="20" height="20" rx="5" fill="#000000" fill-opacity="0.55" stroke="#ffffff" stroke-opacity="0.25" />
+    <text x="356" y="594" font-size="11" text-anchor="middle">🖍️</text>
+    <text x="210" y="690" fill="#e7e9ee" font-size="12" font-weight="600">06:23</text>
+    <text x="210" y="703" fill="#9aa0ac" font-size="10" font-family="Menlo, monospace">similarity 0.305</text>
   </g>
+
+  <!-- card 3: marked negative (red border + black-and-white frame, no annotate button) -->
   <g>
-    <rect x="380" y="576" width="170" height="130" rx="8" fill="#22262f" stroke="#2c303a" />
-    <rect x="380" y="576" width="170" height="96" rx="8" fill="#0c0e12" />
-    <rect x="420" y="600" width="90" height="50" fill="#2a3140" />
-    <text x="390" y="694" fill="#e7e9ee" font-size="11">Marker 3</text>
-    <text x="390" y="710" fill="#9aa0ac" font-size="10" font-family="Menlo, monospace">03:05</text>
+    <rect x="380" y="576" width="170" height="130" rx="8" fill="#22262f" stroke="#ff5c5c" stroke-width="3" />
+    <g filter="url(#gray)">
+      <rect x="381.5" y="577.5" width="167" height="94" rx="7" fill="#0c0e12" />
+      <rect x="381.5" y="577.5" width="167" height="50" fill="#5a4636" />
+      <circle cx="440" cy="620" r="12" fill="#c9a98a" /><rect x="426" y="632" width="28" height="30" rx="7" fill="#a8452f" />
+      <rect x="480" y="600" width="50" height="60" rx="4" fill="#6e7f3a" />
+    </g>
+    <text x="390" y="690" fill="#e7e9ee" font-size="12" font-weight="600">26:37</text>
+    <text x="390" y="703" fill="#9aa0ac" font-size="10" font-family="Menlo, monospace">similarity 0.298</text>
   </g>
-  <g opacity="0.55">
+
+  <!-- cards 4–5: plain results -->
+  <g>
     <rect x="560" y="576" width="170" height="130" rx="8" fill="#22262f" stroke="#2c303a" />
-    <rect x="560" y="576" width="170" height="96" rx="8" fill="#0c0e12" />
-    <text x="570" y="694" fill="#e7e9ee" font-size="11">Marker 4</text>
-    <text x="570" y="710" fill="#9aa0ac" font-size="10" font-family="Menlo, monospace">04:41</text>
+    <rect x="561" y="577" width="168" height="95" rx="7" fill="#0c0e12" />
+    <rect x="561" y="620" width="168" height="52" fill="#262b35" />
+    <circle cx="610" cy="616" r="11" fill="#b98f6e" /><circle cx="680" cy="612" r="11" fill="#d8c08a" />
+    <rect x="706" y="580" width="20" height="20" rx="5" fill="#000000" fill-opacity="0.55" stroke="#ffffff" stroke-opacity="0.25" />
+    <text x="716" y="594" font-size="11" text-anchor="middle">🖍️</text>
+    <text x="570" y="690" fill="#e7e9ee" font-size="12" font-weight="600">06:14</text>
+    <text x="570" y="703" fill="#9aa0ac" font-size="10" font-family="Menlo, monospace">similarity 0.291</text>
+  </g>
+  <g>
+    <rect x="740" y="576" width="170" height="130" rx="8" fill="#22262f" stroke="#2c303a" />
+    <rect x="741" y="577" width="168" height="95" rx="7" fill="#0c0e12" />
+    <rect x="741" y="577" width="168" height="95" rx="7" fill="#1d2129" />
+    <rect x="780" y="610" width="90" height="45" rx="6" fill="#2a3140" />
+    <rect x="886" y="580" width="20" height="20" rx="5" fill="#000000" fill-opacity="0.55" stroke="#ffffff" stroke-opacity="0.25" />
+    <text x="896" y="594" font-size="11" text-anchor="middle">🖍️</text>
+    <text x="750" y="690" fill="#e7e9ee" font-size="12" font-weight="600">65:03</text>
+    <text x="750" y="703" fill="#9aa0ac" font-size="10" font-family="Menlo, monospace">similarity 0.287</text>
   </g>
 
   <!-- floating result actions: Select frames / Feedback / Explain -->
-  <rect x="860" y="740" width="130" height="40" rx="20" fill="#4f8cff" />
-  <text x="925" y="765" fill="#ffffff" font-size="13" font-weight="500" text-anchor="middle">Select frames</text>
-  <rect x="1000" y="740" width="90" height="40" rx="20" fill="#4f8cff" />
-  <text x="1045" y="765" fill="#ffffff" font-size="13" font-weight="500" text-anchor="middle">Feedback</text>
-  <rect x="1100" y="740" width="80" height="40" rx="20" fill="#4f8cff" />
-  <text x="1140" y="765" fill="#ffffff" font-size="13" font-weight="500" text-anchor="middle">Explain</text>
+  <rect x="830" y="740" width="150" height="40" rx="20" fill="#4f8cff" />
+  <text x="905" y="765" fill="#ffffff" font-size="13" font-weight="500" text-anchor="middle">Selecting…</text>
+  <rect x="990" y="740" width="100" height="40" rx="20" fill="#4f8cff" />
+  <text x="1040" y="765" fill="#ffffff" font-size="13" font-weight="500" text-anchor="middle">Feedback</text>
+  <rect x="1100" y="740" width="80" height="40" rx="20" fill="#4f8cff" fill-opacity="0.45" />
+  <text x="1140" y="765" fill="#ffffff" fill-opacity="0.7" font-size="13" font-weight="500" text-anchor="middle">Explain</text>
 
-  <!-- callout badges -->
+  <!-- ================= modals (insets) ================= -->
+
+  <rect x="0" y="800" width="1200" height="400" fill="#0f1116" />
+  <line x1="0" y1="800" x2="1200" y2="800" stroke="#2c303a" stroke-width="1" />
+
+  <!-- inset A: processing overlay (new video) -->
+  <text x="20" y="832" fill="#9aa0ac" font-size="12" font-weight="700" letter-spacing="1">LOADING A NEW VIDEO</text>
+  <rect x="20" y="846" width="560" height="330" rx="10" fill="#14161c" stroke="#2c303a" />
+  <!-- blurred, locked interface underneath -->
+  <g opacity="0.35">
+    <rect x="20" y="846" width="560" height="26" rx="10" fill="#1b1e27" />
+    <rect x="36" y="886" width="528" height="130" rx="6" fill="#000000" />
+    <rect x="36" y="1028" width="528" height="16" rx="4" fill="#22262f" />
+    <rect x="36" y="1058" width="100" height="80" rx="6" fill="#22262f" />
+    <rect x="146" y="1058" width="100" height="80" rx="6" fill="#22262f" />
+  </g>
+  <rect x="20" y="846" width="560" height="330" rx="10" fill="#0a0b0f" fill-opacity="0.72" />
+  <rect x="130" y="916" width="340" height="190" rx="10" fill="#1b1e27" stroke="#2c303a" />
+  <circle cx="300" cy="954" r="15" fill="none" stroke="#2a3d63" stroke-width="3" />
+  <path d="M300 939 a15 15 0 0 1 15 15" fill="none" stroke="#4f8cff" stroke-width="3" />
+  <text x="300" y="997" fill="#e7e9ee" font-size="15" font-weight="700" text-anchor="middle">Processing video…</text>
+  <text x="300" y="1020" fill="#e7e9ee" font-size="12" text-anchor="middle">Building the search index (CLIP)</text>
+  <rect x="160" y="1034" width="280" height="6" rx="3" fill="#22262f" />
+  <rect x="160" y="1034" width="174" height="6" rx="3" fill="#4f8cff" />
+  <text x="300" y="1062" fill="#9aa0ac" font-size="11" text-anchor="middle">704 / 1129 · 62%</text>
+  <text x="300" y="1090" fill="#6b7280" font-size="10" text-anchor="middle">upload → shot keyframes → FAISS index</text>
+
+  <!-- inset B: annotate modal, Segments mode -->
+  <text x="620" y="832" fill="#9aa0ac" font-size="12" font-weight="700" letter-spacing="1">ANNOTATE A FRAME (🖍️)</text>
+  <rect x="620" y="846" width="560" height="330" rx="10" fill="#0a0b0f" stroke="#2c303a" />
+  <rect x="640" y="858" width="520" height="308" rx="10" fill="#1b1e27" stroke="#2c303a" />
+  <text x="656" y="882" fill="#e7e9ee" font-size="13" font-weight="700">08:39</text>
+  <text x="1142" y="882" fill="#9aa0ac" font-size="13" text-anchor="middle">✕</text>
+  <line x1="640" y1="894" x2="1160" y2="894" stroke="#2c303a" />
+  <!-- method toggle: one at a time -->
+  <rect x="656" y="904" width="176" height="28" rx="7" fill="#22262f" stroke="#2c303a" />
+  <rect x="659" y="907" width="78" height="22" rx="5" fill="#3ecf5e" />
+  <text x="698" y="922" fill="#0c0e12" font-size="11" font-weight="700" text-anchor="middle">Segments</text>
+  <text x="784" y="922" fill="#9aa0ac" font-size="11" text-anchor="middle">Bounding box</text>
+  <!-- frame with FastSAM segments outlined -->
+  <rect x="668" y="958" width="464" height="148" fill="#2f3542" />
+  <g clip-path="url(#annotClip)">
+    <rect x="668" y="958" width="464" height="64" fill="#3a404c" stroke="#ffffff" stroke-opacity="0.45" />
+    <rect x="690" y="1030" width="420" height="76" rx="12" fill="#4b5a52" stroke="#ffffff" stroke-opacity="0.45" />
+    <!-- selected segments (green) -->
+    <circle cx="780" cy="1004" r="20" fill="#3ecf5e" fill-opacity="0.45" stroke="#3ecf5e" stroke-width="2" />
+    <rect x="752" y="1026" width="56" height="60" rx="14" fill="#3ecf5e" fill-opacity="0.45" stroke="#3ecf5e" stroke-width="2" />
+    <!-- hovered segment (white highlight) -->
+    <circle cx="900" cy="998" r="19" fill="#d8c08a" stroke="#ffffff" stroke-opacity="0.5" />
+    <rect x="874" y="1019" width="52" height="64" rx="14" fill="#3b5fa8" stroke="#ffffff" stroke-width="1.5" />
+    <rect x="874" y="1019" width="52" height="64" rx="14" fill="#ffffff" fill-opacity="0.35" />
+    <!-- other segments -->
+    <circle cx="1020" cy="1002" r="19" fill="#b98f6e" stroke="#ffffff" stroke-opacity="0.45" />
+    <rect x="994" y="1023" width="52" height="62" rx="14" fill="#9ea3ab" stroke="#ffffff" stroke-opacity="0.45" />
+  </g>
+  <text x="656" y="1124" fill="#9aa0ac" font-size="10">Hover to preview a segment, click to select it (green), click again to deselect.</text>
+  <text x="656" y="1137" fill="#9aa0ac" font-size="10">On Feedback, only the selected segments are kept — every other pixel is erased.</text>
+  <rect x="1032" y="1140" width="56" height="20" rx="6" fill="#22262f" stroke="#2c303a" />
+  <text x="1060" y="1154" fill="#e7e9ee" font-size="11" text-anchor="middle">Clear</text>
+  <rect x="1096" y="1140" width="52" height="20" rx="6" fill="#4f8cff" />
+  <text x="1122" y="1154" fill="#ffffff" font-size="11" text-anchor="middle">Save</text>
+
+  <!-- ================= callout badges ================= -->
   <g font-size="13" font-weight="700" fill="#ffffff" text-anchor="middle">
-    <circle cx="960" cy="12" r="13" fill="#ff9f43" /><text x="960" y="17">1</text>
+    <circle cx="1080" cy="12" r="13" fill="#ff9f43" /><text x="1080" y="17">1</text>
     <circle cx="30" cy="80" r="13" fill="#ff9f43" /><text x="30" y="85">2</text>
     <circle cx="30" cy="368" r="13" fill="#ff9f43" /><text x="30" y="373">3</text>
     <circle cx="76" cy="368" r="13" fill="#ff9f43" /><text x="76" y="373">4</text>
@@ -121,12 +221,13 @@
     <circle cx="1000" cy="368" r="13" fill="#ff9f43" /><text x="1000" y="373">6</text>
     <circle cx="1110" cy="368" r="13" fill="#ff9f43" /><text x="1110" y="373">7</text>
     <circle cx="30" cy="422" r="13" fill="#ff9f43" /><text x="30" y="427">8</text>
-    <circle cx="190" cy="434" r="13" fill="#ff9f43" /><text x="190" y="439">9</text>
+    <circle cx="330" cy="434" r="13" fill="#ff9f43" /><text x="330" y="439">9</text>
     <circle cx="170" cy="532" r="13" fill="#ff9f43" /><text x="170" y="537">10</text>
     <circle cx="30" cy="586" r="13" fill="#ff9f43" /><text x="30" y="591">11</text>
-    <circle cx="1070" cy="12" r="13" fill="#ff9f43" /><text x="1070" y="17">12</text>
-    <circle cx="945" cy="532" r="13" fill="#ff9f43" /><text x="945" y="537">13</text>
-    <circle cx="870" cy="750" r="13" fill="#ff9f43" /><text x="870" y="755">14</text>
-    <circle cx="203" cy="577" r="13" fill="#ff9f43" /><text x="203" y="582">15</text>
+    <circle cx="140" cy="926" r="13" fill="#ff9f43" /><text x="140" y="931">12</text>
+    <circle cx="928" cy="538" r="13" fill="#ff9f43" /><text x="928" y="543">13</text>
+    <circle cx="840" cy="750" r="13" fill="#ff9f43" /><text x="840" y="755">14</text>
+    <circle cx="176" cy="577" r="13" fill="#ff9f43" /><text x="176" y="582">15</text>
+    <circle cx="640" cy="858" r="13" fill="#ff9f43" /><text x="640" y="863">15</text>
   </g>
 </svg>

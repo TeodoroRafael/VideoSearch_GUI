@@ -10,6 +10,8 @@
   --pin: #ff9f43;
   --pin-hover: #ffb86b;
   --danger: #ff5c5c;
+  --shot: #2ed3c6;
+  --annotation: #3ecf5e;
   --radius: 10px;
 }
 
@@ -266,6 +268,19 @@ html, body{
   pointer-events: none;
 }
 
+/* The shot the last clicked search result belongs to. */
+.shot-highlight{
+  position: absolute;
+  top: 0;
+  height: 100%;
+  min-width: 3px;
+  background: rgba(46, 211, 198, 0.35);
+  border-left: 2px solid var(--shot);
+  border-right: 2px solid var(--shot);
+  box-sizing: border-box;
+  pointer-events: none;
+}
+
 .timeline-hover{
   position: absolute;
   top: 0;
@@ -467,17 +482,17 @@ html, body{
   transform: translateY(-1px);
 }
 
-.result-card.has-boxes{
-  border-color: #3ecf5e;
-  box-shadow: 0 0 0 2px #3ecf5e;
+.result-card.has-annotation{
+  border-color: var(--annotation);
+  box-shadow: 0 0 0 2px var(--annotation);
 }
 
-.result-card.has-boxes:hover{
-  border-color: #3ecf5e;
+.result-card.has-annotation:hover{
+  border-color: var(--annotation);
 }
 
 /* A negative selection is the more "active" state -- it wins over the
-   green has-boxes highlight when a card is somehow both. */
+   green has-annotation highlight when a card is somehow both. */
 .result-card.selected{
   border-color: var(--danger);
   box-shadow: 0 0 0 2px var(--danger);
@@ -485,6 +500,22 @@ html, body{
 
 .result-card.selected:hover{
   border-color: var(--danger);
+}
+
+/* A frame marked negative is also shown in black and white, so ruled-out
+   results read as "off" at a glance. */
+.result-card .result-thumb img{
+  transition: filter .2s ease;
+}
+
+.result-card.selected .result-thumb img{
+  filter: grayscale(1);
+}
+
+/* The card whose shot is highlighted on the timeline. */
+.result-card.shot-active{
+  outline: 2px solid var(--shot);
+  outline-offset: 2px;
 }
 
 .result-thumb{
@@ -723,7 +754,7 @@ html, body{
   line-height: 1.4;
 }
 
-/* ---------- annotate modal (bounding boxes) ---------- */
+/* ---------- annotate modal (SAM segments / bounding boxes) ---------- */
 
 .annotate-modal{
   max-width: 900px;
@@ -741,10 +772,15 @@ html, body{
   align-self: flex-start;
 }
 
+/* The wrap must always be exactly the size of the image: the segment
+   canvas and the boxes are positioned over it with inset:0 / percentages.
+   flex:none stops the modal's flex column from squashing it on short
+   screens (which used to shrink the overlay into the top of the frame). */
 .annotate-canvas-wrap{
   position: relative;
   display: inline-block;
-  max-width: 100%;
+  flex: none;
+  max-width: min(100%, 820px);
   line-height: 0;
   cursor: crosshair;
   background: #000;
@@ -752,18 +788,99 @@ html, body{
   overflow: hidden;
 }
 
+/* Fits both the modal width and the visible height (80vh modal minus
+   header, mode toggle, hint and footer), keeping the aspect ratio, so the
+   whole frame is visible without scrolling. */
 .annotate-canvas-wrap img{
   display: block;
-  width: 100%;
-  max-width: 820px;
+  width: auto;
   height: auto;
+  max-width: 100%;
+  max-height: max(200px, calc(80vh - 270px));
   user-select: none;
   -webkit-user-drag: none;
 }
 
+/* Only one method at a time: segments mode shows the SAM overlay and
+   hides boxes; boxes mode the other way around. */
+.annotate-canvas-wrap.mode-segments{
+  cursor: default;
+}
+
+.annotate-canvas-wrap.mode-segments.over-segment{
+  cursor: pointer;
+}
+
+.annotate-canvas-wrap.mode-segments .annotate-box,
+.annotate-canvas-wrap.mode-boxes .segment-canvas{
+  display: none;
+}
+
+.segment-canvas{
+  position: absolute;
+  inset: 0;
+  width: 100%;
+  height: 100%;
+}
+
+.segment-status{
+  position: absolute;
+  inset: 0;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  padding: 0 24px;
+  background: rgba(0, 0, 0, 0.55);
+  color: var(--text);
+  font-size: 13px;
+  line-height: 1.5;
+  text-align: center;
+}
+
+.segment-status[hidden]{
+  display: none;
+}
+
+.segment-status.error{
+  color: var(--danger);
+}
+
+.annotate-mode-toggle{
+  align-self: flex-start;
+  display: inline-flex;
+  padding: 3px;
+  gap: 3px;
+  background: var(--panel-alt);
+  border: 1px solid var(--border);
+  border-radius: 8px;
+}
+
+.annotate-mode-btn{
+  background: transparent;
+  border: none;
+  color: var(--text-dim);
+  padding: 0 14px;
+  height: 28px;
+  border-radius: 6px;
+  font-family: inherit;
+  font-size: 13px;
+  cursor: pointer;
+  transition: background .15s ease, color .15s ease;
+}
+
+.annotate-mode-btn:hover{
+  color: var(--text);
+}
+
+.annotate-mode-btn.active{
+  background: var(--annotation);
+  color: #06240f;
+  font-weight: 600;
+}
+
 .annotate-box{
   position: absolute;
-  border: 2px solid #3ecf5e;
+  border: 2px solid var(--annotation);
   background: rgba(62, 207, 94, 0.15);
   box-sizing: border-box;
 }
@@ -830,4 +947,117 @@ html, body{
 
 .modal-btn.primary:hover{
   background: #3d78e6;
+}
+
+/* ---------- video processing overlay ---------- */
+
+/* Covers the whole app while a loaded video is uploaded / processed
+   (frames + FAISS index) -- nothing underneath is usable until it's ready. */
+.processing-overlay{
+  position: fixed;
+  inset: 0;
+  z-index: 100;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  padding: 16px;
+  background: rgba(10, 11, 15, 0.82);
+  backdrop-filter: blur(3px);
+}
+
+.processing-overlay[hidden]{
+  display: none;
+}
+
+.processing-card{
+  width: min(460px, 100%);
+  background: var(--panel);
+  border: 1px solid var(--border);
+  border-radius: var(--radius);
+  padding: 28px 28px 24px;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 10px;
+  text-align: center;
+  box-shadow: 0 20px 60px rgba(0, 0, 0, 0.5);
+}
+
+.processing-card h2{
+  margin: 6px 0 0;
+  font-size: 17px;
+  font-weight: 600;
+}
+
+.processing-spinner{
+  width: 34px;
+  height: 34px;
+  border-radius: 50%;
+  border: 3px solid var(--accent-dim);
+  border-top-color: var(--accent);
+  animation: toast-spin 0.8s linear infinite;
+}
+
+.processing-spinner[hidden]{
+  display: none;
+}
+
+.processing-stage{
+  margin: 0;
+  font-size: 13px;
+  color: var(--text);
+}
+
+.processing-detail{
+  margin: 0;
+  min-height: 1.4em;
+  font-size: 12px;
+  color: var(--text-dim);
+  font-variant-numeric: tabular-nums;
+}
+
+.processing-bar-track{
+  width: 100%;
+  height: 6px;
+  margin-top: 4px;
+  background: var(--panel-alt);
+  border-radius: 3px;
+  overflow: hidden;
+}
+
+.processing-bar{
+  width: 0%;
+  height: 100%;
+  background: var(--accent);
+  border-radius: 3px;
+  transition: width .3s ease;
+}
+
+/* Stage whose length isn't known yet: a sliding indeterminate bar. */
+.processing-bar-track.indeterminate .processing-bar{
+  width: 30%;
+  animation: processing-indeterminate 1.2s ease-in-out infinite;
+}
+
+@keyframes processing-indeterminate{
+  from{ transform: translateX(-100%); }
+  to{ transform: translateX(340%); }
+}
+
+.processing-card.error h2{
+  color: var(--danger);
+}
+
+.processing-card.error .processing-bar-track{
+  display: none;
+}
+
+.processing-actions{
+  display: flex;
+  gap: 10px;
+  margin-top: 8px;
+}
+
+.processing-actions[hidden]{
+  display: none;
 }
