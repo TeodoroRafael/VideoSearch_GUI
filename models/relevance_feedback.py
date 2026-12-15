@@ -375,21 +375,30 @@ class ImageEmbeddingRelevanceFeedback(RelevanceFeedback):
         than one positive/negative average -- e.g. a specific (bounding-box)
         one and a generalist (whole-frame) one weighted differently -- can
         request each separately instead of getting them pooled into one."""
-        return self._average_embedding(self._open_images(image_paths) + (images or []))
+        embeddings = self.embed_images(image_paths, images)
+        return embeddings.mean(dim=0) if embeddings is not None else None
+
+    def embed_images(
+        self,
+        image_paths: Optional[List[str]] = None,
+        images: Optional[List[Image.Image]] = None,
+    ) -> Optional[torch.Tensor]:
+        """Per-image (N, dim) L2-normalized embeddings, before averaging --
+        None if there are no images. For callers that need each image on its
+        own, e.g. query expansion scoring candidate terms against every
+        positive crop (models/query_expansion.py)."""
+        all_images = self._open_images(image_paths) + (images or [])
+        if not all_images:
+            return None
+        inputs = self.vlm_wrapper_retrieval.process_inputs(images=all_images)
+        with torch.no_grad():
+            embeddings = self.vlm_wrapper_retrieval.get_image_embeddings(inputs)
+        return F.normalize(embeddings, p=2, dim=-1)
 
     def _open_images(self, image_paths: Optional[List[str]]) -> List[Image.Image]:
         if not image_paths:
             return []
         return [Image.open(path).convert("RGB") for path in image_paths]
-
-    def _average_embedding(self, images: List[Image.Image]) -> Optional[torch.Tensor]:
-        if not images:
-            return None
-        inputs = self.vlm_wrapper_retrieval.process_inputs(images=images)
-        with torch.no_grad():
-            embeddings = self.vlm_wrapper_retrieval.get_image_embeddings(inputs)
-        embeddings = F.normalize(embeddings, p=2, dim=-1)
-        return embeddings.mean(dim=0)
 
 
 class ImageBasedVLMRelevanceFeedback(RelevanceFeedback):

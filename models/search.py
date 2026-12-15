@@ -1,7 +1,7 @@
 import json
 import os
 import re
-from typing import Any, Dict, List, Optional, Tuple
+from typing import Any, Dict, List, Optional, Tuple, Union
 
 import numpy as np
 from PIL import Image
@@ -21,6 +21,7 @@ from models.annotation import get_annotation
 from models.configs import load_vlm_wrapper
 from models.frame_extractor import frames_dir_for_video, get_video_fps
 from models.segmentation import build_selected_segments_image
+from models.query_expansion import expand_query
 from models.relevance_feedback import (
     CaptionVLMRelevanceFeedback,
     ImageEmbeddingRelevanceFeedback,
@@ -203,14 +204,27 @@ def compute_feedback_query_vector(
     model_id: Optional[str] = None,
     device: Optional[str] = None,
     alpha: float = 0.8,
-    beta_specific: float = 0.4,
-    beta_generalist: float = 0.15,
-    gamma: float = 0.3,
-) -> np.ndarray:
+    beta_specific: float = 0.3,
+    beta_generalist: float = 0.2,
+    gamma: float = 0.2,
+    beta_text: float = 0.2,
+    return_expansion: bool = False,
+) -> Union[np.ndarray, Tuple[np.ndarray, List[Dict[str, Any]]]]:
     """
     Computes the updated query embedding for one relevance-feedback round:
         updated = alpha*query + beta_specific*positive_specific
-                  + beta_generalist*positive_generalist - gamma*negative
+                  + beta_generalist*positive_generalist
+                  + beta_text*positive_text - gamma*negative
+
+    positive_text is a WordNet query expansion (models/query_expansion.py):
+    synonyms/hyponyms/hypernyms of the query's own words, substituted into
+    the query, kept only if they match the annotated positive crops better
+    than the query itself does (net of the negatives) and stay close to the
+    query. It reinforces the aspect the user marked using words anchored on
+    their query, instead of a free-form caption of the crop. It runs only
+    when there are annotation crops: a frame merely left unselected doesn't
+    say which aspect to emphasize. return_expansion=True also returns the
+    kept terms (what Explain shows), as (vector, terms).
 
     A label annotated via the GUI's annotate tool (POST /api/annotations,
     models/annotation.py) is represented ONLY by that annotation -- its
@@ -272,20 +286,32 @@ def compute_feedback_query_vector(
 
     feedback = ImageEmbeddingRelevanceFeedback(vlm_wrapper_retrieval=wrapper)
     positive_generalist_embeds = feedback.embed_average(image_paths=positive_paths)
-    positive_specific_embeds = feedback.embed_average(images=positive_crops)
-    negative_embeds = feedback.embed_average(image_paths=negative_paths, images=negative_crops)
+    positive_crop_embeds = feedback.embed_images(images=positive_crops)
+    positive_specific_embeds = positive_crop_embeds.mean(dim=0) if positive_crop_embeds is not None else None
+    negative_image_embeds = feedback.embed_images(image_paths=negative_paths, images=negative_crops)
+    negative_embeds = negative_image_embeds.mean(dim=0) if negative_image_embeds is not None else None
+
+    positive_text_embeds, expanded_terms = None, []
+    if positive_crop_embeds is not None and beta_text > 0:
+        positive_text_embeds, expanded_terms = expand_query(
+            wrapper, query, query_embeds, positive_crop_embeds, negative_image_embeds
+        )
 
     updated_query_embeds = alpha * query_embeds
     if positive_specific_embeds is not None:
         updated_query_embeds = updated_query_embeds + beta_specific * positive_specific_embeds
     if positive_generalist_embeds is not None:
         updated_query_embeds = updated_query_embeds + beta_generalist * positive_generalist_embeds
+    if positive_text_embeds is not None:
+        updated_query_embeds = updated_query_embeds + beta_text * positive_text_embeds
     if negative_embeds is not None:
         updated_query_embeds = updated_query_embeds - gamma * negative_embeds
     updated_query_embeds = F.normalize(updated_query_embeds, p=2, dim=-1)
 
     query_vector = updated_query_embeds.cpu().numpy().astype("float32")
     faiss.normalize_L2(query_vector)
+    if return_expansion:
+        return query_vector, expanded_terms
     return query_vector
 
 

@@ -1648,6 +1648,7 @@
         negativeLabels,
         queryVector: data.query_vector || null,
         annotationsByLabel: data.annotations || {}, // needed by Explain -- the memory file itself gets cleared
+        expandedTerms: data.expanded_terms || [],   // WordNet terms folded into this round's query, shown by Explain
       };
       explainCache = null; // this feedback round is new -- any cached captions are stale
       updateExplainAvailability();
@@ -1763,6 +1764,7 @@
           positive_labels: lastFeedback.positiveLabels,
           negative_labels: lastFeedback.negativeLabels,
           annotations: lastFeedback.annotationsByLabel,
+          expanded_terms: lastFeedback.expandedTerms, // marked as "kept" in the caption highlights
         }),
       });
       data = await res.json();
@@ -1790,10 +1792,20 @@
 
   function renderExplainGallery({ positive, negative }) {
     explainModalBody.innerHTML = '';
+    const expandedTerms = (lastFeedback && lastFeedback.expandedTerms) || [];
 
-    if (!positive.length && !negative.length) {
+    if (!positive.length && !negative.length && !expandedTerms.length) {
       renderExplainMessage('No feedback to explain.');
       return;
+    }
+
+    if (expandedTerms.length) {
+      const counts = countTermMentions(positive, negative);
+      explainModalBody.appendChild(buildExpansionSection(expandedTerms, counts));
+    }
+
+    if ([...positive, ...negative].some((item) => item.highlights && item.highlights.length)) {
+      explainModalBody.appendChild(buildHighlightLegend());
     }
 
     if (positive.length) {
@@ -1802,6 +1814,143 @@
     if (negative.length) {
       explainModalBody.appendChild(buildExplainSection('Ruled out', 'negative', negative));
     }
+  }
+
+  // ---------------------------------------------------------------------
+  // Caption highlighting. /api/explain returns, per caption, the spans
+  // that belong to the query's WordNet neighbourhood
+  // (models/query_expansion.py's caption_highlights, lemmatized so
+  // "cars"/"rides" match): the query's own words, their WordNet relatives
+  // (synonym / hyponym / hypernym / similar), and -- strongest -- the terms
+  // this feedback round actually folded into the query ("kept").
+  // ---------------------------------------------------------------------
+
+  const RELATION_LABELS = {
+    query: 'query word',
+    kept: 'reinforced the query',
+    synonym: 'synonym',
+    hyponym: 'more specific kind',
+    hypernym: 'more general kind',
+    similar: 'similar adjective',
+  };
+
+  // Splits `text` into [{ text, hl? }] segments from the server's spans.
+  function splitByHighlights(text, highlights) {
+    text = text || '';
+    const spans = (highlights || []).slice().sort((a, b) => a.start - b.start);
+    const parts = [];
+    let last = 0;
+    for (const h of spans) {
+      if (h.start < last || h.end > text.length) continue;
+      if (h.start > last) parts.push({ text: text.slice(last, h.start) });
+      parts.push({ text: text.slice(h.start, h.end), hl: h });
+      last = h.end;
+    }
+    if (last < text.length) parts.push({ text: text.slice(last) });
+    return parts;
+  }
+
+  function highlightTitle(h) {
+    if (h.relation === 'query') return `Query word "${h.source}"`;
+    if (h.kept) {
+      const rel = h.wordnet_relation ? `${h.wordnet_relation} of "${h.source}", ` : '';
+      return `"${h.term}" (${rel}${Math.round((h.weight || 0) * 100)}% of the reinforcement)`;
+    }
+    return `"${h.term}": ${RELATION_LABELS[h.relation] || h.relation} of "${h.source}" (not used to reinforce)`;
+  }
+
+  // kept term (lowercased) -> { positive, negative }: in how many captions
+  // of each side it appears.
+  function countTermMentions(positive, negative) {
+    const counts = new Map();
+    for (const [side, items] of [['positive', positive], ['negative', negative]]) {
+      for (const item of items) {
+        const seen = new Set((item.highlights || []).filter((h) => h.kept).map((h) => h.term.toLowerCase()));
+        for (const key of seen) {
+          const c = counts.get(key) || { positive: 0, negative: 0 };
+          c[side] += 1;
+          counts.set(key, c);
+        }
+      }
+    }
+    return counts;
+  }
+
+  function buildHighlightLegend() {
+    const legend = document.createElement('div');
+    legend.className = 'highlight-legend';
+    for (const [cls, text] of [
+      ['caption-term-kept', 'reinforced the query'],
+      ['caption-term-related', 'WordNet synonym / related'],
+      ['caption-term-query', 'query word'],
+    ]) {
+      const item = document.createElement('span');
+      const sample = document.createElement('mark');
+      sample.className = `caption-term ${cls}`;
+      sample.textContent = 'abc';
+      item.append(sample, ` ${text}`);
+      legend.appendChild(item);
+    }
+    return legend;
+  }
+
+  // Hovering a chip dims every other highlight, so it's easy to see where
+  // that one term shows up.
+  function setActiveTerm(key) {
+    explainModalBody.classList.toggle('has-active-term', !!key);
+    for (const mark of explainModalBody.querySelectorAll('.caption-term')) {
+      mark.classList.toggle('is-active', !!key && mark.dataset.term === key);
+    }
+  }
+
+  // The WordNet query expansion (models/query_expansion.py) this feedback
+  // round folded into the query: each kept term, the query word it
+  // replaced, and its weight within the expansion vector. Comes with the
+  // /api/feedback response itself, so it needs no /api/explain call.
+  function buildExpansionSection(terms, counts) {
+    const section = document.createElement('div');
+    section.className = 'explain-section explain-section-expansion';
+
+    const heading = document.createElement('h3');
+    heading.className = 'explain-section-title';
+    heading.textContent = 'Query reinforced with';
+    section.appendChild(heading);
+
+    const list = document.createElement('div');
+    list.className = 'expansion-terms';
+    for (const term of terms) {
+      const chip = document.createElement('span');
+      const key = term.term.toLowerCase();
+      const mentions = counts.get(key) || { positive: 0, negative: 0 };
+      const total = mentions.positive + mentions.negative;
+
+      chip.className = 'expansion-term' + (total ? ' is-mentioned' : '');
+      chip.title = `"${term.text}" (${term.relation} of "${term.source}") — gain ${term.gain.toFixed(3)}, ` +
+        `similarity to query ${term.query_similarity.toFixed(3)}\n` +
+        (total
+          ? `Mentioned in ${mentions.positive} kept / ${mentions.negative} ruled-out caption(s)`
+          : 'Not mentioned in any caption');
+
+      const word = document.createElement('span');
+      word.textContent = term.term;
+      const weight = document.createElement('span');
+      weight.className = 'expansion-weight';
+      weight.textContent = `${Math.round(term.weight * 100)}%`;
+      chip.append(word, weight);
+
+      if (total) {
+        const badge = document.createElement('span');
+        badge.className = 'expansion-mentions';
+        badge.textContent = `${mentions.positive}✓ ${mentions.negative}✕`;
+        chip.appendChild(badge);
+        chip.addEventListener('mouseenter', () => setActiveTerm(key));
+        chip.addEventListener('mouseleave', () => setActiveTerm(null));
+      }
+
+      list.appendChild(chip);
+    }
+    section.appendChild(list);
+    return section;
   }
 
   function buildExplainSection(title, kind, items) {
@@ -1838,7 +1987,20 @@
 
     const caption = document.createElement('div');
     caption.className = 'explain-caption';
-    caption.textContent = item.caption;
+    for (const part of splitByHighlights(item.caption, item.highlights)) {
+      if (!part.hl) {
+        caption.appendChild(document.createTextNode(part.text));
+        continue;
+      }
+      const h = part.hl;
+      const kind = h.kept ? 'kept' : (h.relation === 'query' ? 'query' : 'related');
+      const mark = document.createElement('mark');
+      mark.className = `caption-term caption-term-${kind}`;
+      mark.dataset.term = (h.term || '').toLowerCase();
+      mark.title = highlightTitle(h);
+      mark.textContent = part.text;
+      caption.appendChild(mark);
+    }
 
     card.appendChild(caption);
     return card;

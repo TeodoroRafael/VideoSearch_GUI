@@ -726,6 +726,101 @@ html, body{
   border-left-color: var(--danger);
 }
 
+.explain-section-expansion .explain-section-title{
+  border-left-color: var(--accent);
+}
+
+.expansion-terms{
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+}
+
+.expansion-term{
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  padding: 4px 10px;
+  border: 1px solid var(--accent-dim);
+  border-radius: 999px;
+  background: var(--panel-alt);
+  font-size: 12px;
+  color: var(--text);
+  cursor: default;
+}
+
+.expansion-weight{
+  color: var(--text-dim);
+  font-variant-numeric: tabular-nums;
+}
+
+/* term that also shows up in at least one caption below */
+.expansion-term.is-mentioned{
+  border-color: var(--accent);
+  cursor: pointer;
+}
+
+.expansion-term.is-mentioned:hover{
+  background: var(--accent-dim);
+}
+
+.expansion-mentions{
+  padding-left: 6px;
+  border-left: 1px solid var(--border);
+  color: var(--text-dim);
+  font-size: 11px;
+  font-variant-numeric: tabular-nums;
+}
+
+/* words of a caption that belong to the query's WordNet neighbourhood */
+.caption-term{
+  color: var(--text);
+  border-radius: 3px;
+  padding: 0 2px;
+  background: transparent;
+  transition: background 0.12s, opacity 0.12s;
+}
+
+/* folded into the query by this feedback round -- strongest */
+.caption-term-kept{
+  background: rgba(79, 140, 255, 0.35);
+  box-shadow: inset 0 -2px 0 var(--accent);
+  font-weight: 600;
+}
+
+/* WordNet synonym / hyponym / hypernym of a query word */
+.caption-term-related{
+  background: rgba(255, 159, 67, 0.22);
+  box-shadow: inset 0 -1px 0 var(--pin);
+}
+
+/* the query's own words */
+.caption-term-query{
+  box-shadow: inset 0 -1px 0 var(--text-dim);
+}
+
+.has-active-term .caption-term{
+  opacity: 0.35;
+}
+
+.has-active-term .caption-term.is-active{
+  opacity: 1;
+  background: rgba(79, 140, 255, 0.55);
+}
+
+.highlight-legend{
+  display: flex;
+  flex-wrap: wrap;
+  gap: 14px;
+  margin-top: 20px;
+  font-size: 11.5px;
+  color: var(--text-dim);
+}
+
+.highlight-legend + .explain-section{
+  margin-top: 12px;
+}
+
 .explain-gallery{
   display: grid;
   grid-template-columns: repeat(auto-fill, minmax(160px, 1fr));

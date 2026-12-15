@@ -11,6 +11,9 @@ scikit-learn==1.2.2
 tqdm==4.67.1
 faiss-cpu==1.11.0
 opencv-python-headless==4.10.0.84
+# WordNet query expansion (models/query_expansion.py); the corpus itself is
+# fetched with `python -m nltk.downloader wordnet` (or on first use).
+nltk==3.9.1
 torchvision==0.21.0
 # FastSAM (segment annotations). ultralytics also declares opencv-python;
 # `pip install -r` will add it next to the headless build (both provide cv2,

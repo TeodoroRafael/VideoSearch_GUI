@@ -213,6 +213,7 @@ from models.annotation import (
     save_annotation,
 )
 from models.segmentation import ensure_segment_map
+from models.query_expansion import caption_highlights, caption_lexicon
 from models.pins import build_pin_record, delete_pin, load_pins, pin_time_seconds, upsert_pin
 from models.search import (
     compute_feedback_query_vector,
@@ -486,13 +487,14 @@ class Handler(SimpleHTTPRequestHandler):
             )
             return
 
-        updated_query_vector = compute_feedback_query_vector(
+        updated_query_vector, expanded_terms = compute_feedback_query_vector(
             str(video_path),
             video_name,
             query,
             positive_labels=positive_labels,
             negative_labels=negative_labels,
             annotations_by_label=annotations_by_label,
+            return_expansion=True,
         )
         matches = search_with_vector(str(video_path), video_name, updated_query_vector[0].tolist(), k=k)
         # The annotations (if any) have already been folded into this
@@ -507,6 +509,8 @@ class Handler(SimpleHTTPRequestHandler):
             "results": self.matches_to_results(matches),
             "query_vector": updated_query_vector[0].tolist(),
             "annotations": self.annotations_payload(annotations_by_label),
+            # WordNet terms folded into this round's query (shown by Explain).
+            "expanded_terms": expanded_terms,
         })
 
     def annotations_payload(self, annotations_by_label):
@@ -573,11 +577,20 @@ class Handler(SimpleHTTPRequestHandler):
             annotations_by_label=annotations_by_label,
         )
 
+        # Words in the captions that belong to the query's WordNet
+        # neighbourhood (query words, their relatives, and the terms the
+        # feedback round actually folded in), for the GUI to highlight.
+        expanded_terms = payload.get("expanded_terms") or []
+        if not isinstance(expanded_terms, list):
+            expanded_terms = []
+        lexicon = caption_lexicon(query, [t for t in expanded_terms if isinstance(t, dict)])
+
         def to_gallery(entries):
             return [
                 {
                     "label": entry["label"],
                     "caption": entry["caption"],
+                    "highlights": caption_highlights(entry["caption"], lexicon),
                     "mode": entry.get("mode"),
                     "boxes": entry.get("boxes"),
                     "url": self.static_url(entry.get("image_path") or frame_path_for_label(str(video_path), entry["label"])),

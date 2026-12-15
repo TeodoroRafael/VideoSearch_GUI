@@ -20,8 +20,9 @@ FAISS datasets and, for Explain, runs a captioning VLM.
 | [models/annotation.py](models/annotation.py) | Reads/writes `<video name>_annotations.json`, the annotation "memory" file — one method per frame, `{mode: "segments", segment_ids}` or `{mode: "boxes", boxes}` (older bare box lists still read as boxes): `get_annotation()`/`save_annotation()` for one frame, `load_all_annotations()`, `clear_annotations()` to drop the whole file once a round has consumed it |
 | [models/video_pipeline.py](models/video_pipeline.py) | Background processing job per video (keyframe extraction, then CLIP + FAISS index) with a pollable status: `start()`, `get_status()` |
 | [models/segmentation.py](models/segmentation.py) | On-demand "segment everything" for one frame: FastSAM-x (ultralytics, default, ~0.3 s/frame on MPS; weights in `checkpoints/FastSAM-x.pt`, downloaded if missing) or SAM ViT-B (`SEGMENTATION_MODEL=sam`; point grid → mask decoder → IoU/stability filter → box NMS, ~10 s/frame) → one label map per frame (largest masks painted first, slivers dropped, leftovers absorbed so the whole frame is covered). `ensure_segment_map()` caches it as `segments/<frame>.png` (id = R + 256·G); `build_selected_segments_image()` erases every unselected pixel and returns the selection's bbox |
-| [models/search.py](models/search.py) | `search_frames()` embeds a text query and searches a video's FAISS index for the `k` most similar frames (cosine similarity); `compute_feedback_query_vector()` folds relevance feedback (whole frames, bounding-box crops and/or selected-segment images — `prepare_annotation()` / `annotation_crops()`) into the query, weighted per the formula below; `search_with_vector()` re-searches the index with an already-computed vector (what resizing `k` reuses); `explain_feedback()` captions a feedback round's frames — every negative one, and only the positive ones with a saved annotation — for the Explain modal |
-| [models/relevance_feedback.py](models/relevance_feedback.py) | `RocchioUpdate` (the original `alpha*query + beta*positive - gamma*negative` query-update math — still used by `checkpoints/relevance_feedback_checkpoint.py`; the live app's `compute_feedback_query_vector` extends this formula and applies it directly rather than through this class, see below); `ImageEmbeddingRelevanceFeedback` (embeds and averages retrieval-space image embeddings — `embed_average()` computes one group's average, e.g. "box crops from positive frames", so the live query update can combine several differently-weighted groups); `CaptionVLMRelevanceFeedback` (captions images with a VLM and embeds the captions — used by `explain_feedback` and the checkpoint, not by the live query update); `crop_annotation_boxes()` crops+resizes a frame's saved boxes to the model's input size; `whole_image_box()` helper for treating a whole image as one fragment; `ImageBasedVLMRelevanceFeedback` (extracts annotated image fragments — defined but not currently wired into any flow) |
+| [models/search.py](models/search.py) | `search_frames()` embeds a text query and searches a video's FAISS index for the `k` most similar frames (cosine similarity); `compute_feedback_query_vector()` folds relevance feedback (whole frames, bounding-box crops and/or selected-segment images — `prepare_annotation()` / `annotation_crops()` — plus a WordNet query expansion confirmed by the positive crops) into the query, weighted per the formula below; `search_with_vector()` re-searches the index with an already-computed vector (what resizing `k` reuses); `explain_feedback()` captions a feedback round's frames — every negative one, and only the positive ones with a saved annotation — for the Explain modal |
+| [models/query_expansion.py](models/query_expansion.py) | `expand_query()` — WordNet query expansion: synonyms/hyponyms/hypernyms (and similar adjectives) of the query's own nouns/adjectives, substituted into the query, scored by the retrieval model against the positive crops vs. the negatives, filtered by similarity to the query, and averaged (softmax of their gains) into the `positive_text` term of the query update; `wordnet_candidates()` builds the candidate list |
+| [models/relevance_feedback.py](models/relevance_feedback.py) | `RocchioUpdate` (the original `alpha*query + beta*positive - gamma*negative` query-update math — still used by `checkpoints/relevance_feedback_checkpoint.py`; the live app's `compute_feedback_query_vector` extends this formula and applies it directly rather than through this class, see below); `ImageEmbeddingRelevanceFeedback` (embeds and averages retrieval-space image embeddings — `embed_average()` computes one group's average and `embed_images()` the per-image embeddings behind it, e.g. "box crops from positive frames", so the live query update can combine several differently-weighted groups); `CaptionVLMRelevanceFeedback` (captions images with a VLM and embeds the captions — used by `explain_feedback` and the checkpoint, not by the live query update); `crop_annotation_boxes()` crops+resizes a frame's saved boxes to the model's input size; `whole_image_box()` helper for treating a whole image as one fragment; `ImageBasedVLMRelevanceFeedback` (extracts annotated image fragments — defined but not currently wired into any flow) |
 | [models/configs.py](models/configs.py), [models/clip.py](models/clip.py), [models/siglip.py](models/siglip.py), [models/llava.py](models/llava.py), [models/vlm_wrapper.py](models/vlm_wrapper.py), [models/utils.py](models/utils.py) | VLM model/processor wrappers (CLIP, SigLIP, LLaVA) that `write_faiss_index.py` and `search.py` pick between via `model_family` |
 | [checkpoints/vlm_checkpoint.py](checkpoints/vlm_checkpoint.py), [checkpoints/relevance_feedback_checkpoint.py](checkpoints/relevance_feedback_checkpoint.py) | Standalone, offline-image scripts proving the embedding/captioning/Rocchio pipeline actually works (cosine similarity between matching text/images; relevance feedback closing the gap between images marked Relevant vs Irrelevant) — not part of the running app, and unaffected by the live app's extended query-update formula |
 | `requirements.txt` | pip dependencies for `server.py` and the `models/` package (torch, transformers, faiss-cpu, opencv-python-headless, ...) |
@@ -388,16 +389,17 @@ sequenceDiagram
     BE->>M: compute_feedback_query_vector(video_path, video_name, query, positive_labels, negative_labels)
     M->>M: embed_query() — CLIP text embedding, L2-normalized
     M->>FS: for each label, its annotation decides whole frame vs. crops (see below)
-    M->>M: ImageEmbeddingRelevanceFeedback.embed_average() — one average each for\npositive_specific, positive_generalist, and negative
-    M->>M: updated = alpha*query + beta_specific*positive_specific\n+ beta_generalist*positive_generalist - gamma*negative, re-normalized
-    M-->>BE: updated query vector
+    M->>M: ImageEmbeddingRelevanceFeedback.embed_average()/embed_images() — one average each for\npositive_specific, positive_generalist, and negative
+    M->>M: expand_query() (only if there are positive crops) — WordNet candidates scored\nagainst the positive crops vs. negatives -> positive_text + the kept terms
+    M->>M: updated = alpha*query + beta_specific*positive_specific\n+ beta_generalist*positive_generalist + beta_text*positive_text - gamma*negative, re-normalized
+    M-->>BE: updated query vector, expanded_terms
     BE->>M: search_with_vector(video_path, video_name, updated_vector, k)
     M->>FS: faiss index.search() — same index, no rebuild
     M-->>BE: [{ label, path, frame_idx, time, score }, ...]
     BE->>FS: clear_annotations() — the annotations above have now been consumed
-    BE-->>FE: { query, results: [...], query_vector, annotations }
+    BE-->>FE: { query, results: [...], query_vector, annotations, expanded_terms }
     FE->>FE: renderFrameResults() — replaces the grid, resets selection
-    FE->>FE: lastFeedback = { positiveLabels, negativeLabels, queryVector, annotationsByLabel }\n(kept for the k slider and Explain) — explainCache = null (stale)
+    FE->>FE: lastFeedback = { positiveLabels, negativeLabels, queryVector, annotationsByLabel, expandedTerms }\n(kept for the k slider and Explain) — explainCache = null (stale)
 ```
 
 ### How a label becomes "whole frame" vs. "annotation crops"
@@ -447,15 +449,47 @@ by how specific the positive signal is:
 updated_query = alpha·query
               + beta_specific·avg(positive_specific)      (box crops / selected segments)
               + beta_generalist·avg(positive_generalist)  (whole frames)
+              + beta_text·positive_text                   (WordNet query expansion, see below)
               − gamma·avg(negative)
 ```
 
-Defaults: `alpha=0.8`, `beta_specific=0.4`, `beta_generalist=0.15`,
-`gamma=0.3` — `alpha` and `gamma` unchanged from the original formula;
+Defaults: `alpha=0.8`, `beta_specific=0.3`, `beta_generalist=0.2`,
+`gamma=0.2` — `alpha` unchanged from the original formula;
 `beta_specific > beta_generalist` so a region the user explicitly boxed
 pulls the query harder than a frame merely left unselected. Whichever
 positive term has nothing to average (no boxed frames, or no unboxed ones)
 is simply omitted rather than treated as zero.
+
+### WordNet query expansion (`positive_text`)
+
+Why not captions: a captioning VLM describes *everything* in a crop
+(background, colors, actions), not the aspect the user meant to
+emphasize, and it isn't the model that searches the index. Instead,
+[models/query_expansion.py](models/query_expansion.py) builds a bag of
+words anchored on the query and lets the retrieval model choose from it:
+
+1. **Candidates** — for each content word of the query (nouns/adjectives;
+   two-word compounds like "traffic light" as one unit), its most frequent
+   WordNet sense's synonyms, hyponyms (ranked by corpus frequency, capped),
+   hypernyms and, for adjectives, similar adjectives. Each is substituted
+   into the query ("red car" → "red sedan") so it modulates the query
+   rather than replacing it. Verbs are skipped (substitutions were mostly
+   noise), and so are hyponyms that are kinds of person — WordNet files
+   roles, ethnicities, religions and slurs side by side there.
+2. **Score** — in the retriever's embedding space:
+   `gain(t) = [sim(t, pos) − 0.5·sim(t, neg)] − [same for the query]`,
+   using each positive crop and each negative image individually.
+3. **Select** — `gain > 0` (beats the query itself on the marked regions)
+   and `cos(t, query) ≥ 0.85` (drift guard), top 8 by gain.
+4. **Combine** — softmax(gain / 0.01)-weighted mean of the kept
+   candidates' text embeddings → `positive_text`, `beta_text=0.2`.
+
+It only runs when there are positive annotation crops — a frame merely
+left unselected doesn't say which aspect to emphasize. The kept terms
+(with gain, query similarity and weight) come back as `expanded_terms` and
+are shown at the top of the Explain modal ("Query reinforced with").
+Requires `nltk` and its `wordnet` corpus (downloaded on first use if
+missing; the Dockerfile pre-downloads it).
 
 Notes:
 
@@ -502,7 +536,7 @@ sequenceDiagram
         M-->>BE: { positive: [{label, caption, mode, boxes, image_path}, ...], negative: [...] }
         BE-->>FE: { query, positive: [{ label, url, caption, mode, boxes }, ...], negative: [...] }\n(url = segments/<frame>_selected.png for segments, the frame otherwise)
         FE->>FE: explainCache = { positive, negative } — reused by any Explain click\nuntil the next Feedback round
-        FE->>FE: renderExplainGallery() — a "Kept (annotated)" section and a "Ruled out" section;\nany entry with boxes gets them burned into its image (renderBoxesOntoImage) before display
+        FE->>FE: renderExplainGallery() — a "Query reinforced with" section (lastFeedback.expandedTerms, no request needed),\na "Kept (annotated)" section and a "Ruled out" section;\nany entry with boxes gets them burned into its image (renderBoxesOntoImage) before display
     end
 ```
 
